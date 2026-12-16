@@ -4,8 +4,10 @@ Collects a quarter's purchase invoices and receipts, adds the invoices you issue
 checks it against the bank statements and shows the figures of the VAT return for you to check: Malta (VAT FORM 003/2011)
 or the Netherlands (aangifte omzetbelasting).
 
-It was written for one Maltese sole trader. It **never files or submits anything** and nothing
-in it is tax advice: you decide every tax question and you submit the return yourself.
+It is for a sole trader or small business that files its own VAT return. Two countries are built in, Malta and the
+Netherlands; a country is a set of rates, boxes and rules in `rules.yml` plus one function that fills the form. It
+**never files or submits anything** and nothing in it is tax advice: you decide every tax question and you submit the
+return yourself.
 
 ## What it does
 
@@ -25,6 +27,8 @@ in it is tax advice: you decide every tax question and you submit the return you
   `--lan` it can also be opened on a phone on the same network, to photograph a receipt when you get it.
 - Adds the built quarters up to a year: income, expenses per category, wear and tear on assets, the profit and an
   estimate of the income tax, as a working paper for the annual return.
+- Compares its figures with returns you really filed, box by box (`--compare`), so you can see how far to trust it
+  before you use it for a new period.
 
 ## Screenshots
 
@@ -137,6 +141,16 @@ supplementation, per year: `{"2025-Q4": {"1a": 6480, "5b": 144, "5c": 1216}, "20
 box that differs the documents the tool counted in it. A difference you have traced goes in the same file under
 `"_explained": {"2025-Q4": {"5b": "two receipts were on paper"}}`. `python -m unittest` fails on every filed box that is
 neither reproduced nor explained, so a change to the rules cannot silently break a period that used to match.
+
+How far this got on the author's own filed returns (an accountant prepared the Dutch ones):
+
+- Malta: one filed quarter, all 55 boxes of the form equal.
+- The Netherlands, income tax: two filed years equal to the euro.
+- The Netherlands, VAT: the sales boxes equal in every quarter that was built, apart from two invoices the accountant
+  booked in another period. The input VAT differs by tens of euros per quarter: the accountant decided per purchase
+  whether it was for the business and claimed late invoices in the next return, while the tool goes by invoice date
+  and by the suppliers you mark `business: true`. Expect the same kind of difference on your own figures; the
+  comparison lists the documents behind it.
 
 ## The year
 
