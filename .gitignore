@@ -26,3 +26,6 @@ tmp.sh
 
 # Made-up quarter written by demo.py
 demo_output/
+
+# A second VAT registration (another country) kept in its own output folder
+output_*/

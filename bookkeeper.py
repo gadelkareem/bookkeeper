@@ -10,6 +10,8 @@
     python bookkeeper.py --html-to-pdf        # only convert already-saved .html receipts to PDF (no Gmail)
     python bookkeeper.py --final --quarter 2026-Q3   # no Gmail: table, PDFs, worksheet, bank matching for the quarter
     python bookkeeper.py --portal                    # local portal: collect, upload, build, review, VAT return form
+    python bookkeeper.py --portal --lan              # the same, also reachable from a phone on the local network
+    python bookkeeper.py --year 2026                 # income and expenses of the year, for the income tax return
 """
 import argparse
 import base64
@@ -136,10 +138,14 @@ DATE_VALUE = (r'(\d{4}-\d{2}-\d{2}|\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{1,2}\s+[A-Za
 DATE_RE = re.compile(DATE_LABEL + r'\s*[:\-]?\s*' + DATE_VALUE, re.I)
 
 
-def parse_date(raw: str) -> date | None:
-    """Parse the date formats seen on invoices; numeric dates are day-first (European)."""
+def parse_date(raw: str, month_first: bool = False) -> date | None:
+    """Parse the date formats seen on invoices; numeric dates are day-first (European) unless month_first is set."""
     raw = raw.strip()
     try:
+        m = re.fullmatch(r'(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})', raw)
+        if m:
+            d, mo = (int(m[3]), int(m[1])) if month_first else (int(m[1]), int(m[3]))
+            return date(int(m[4]) + (2000 if len(m[4]) == 2 else 0), mo, d)
         if re.fullmatch(r'\d{4}-\d{2}-\d{2}', raw):
             return date.fromisoformat(raw)
         m = re.fullmatch(r'(\d{1,2})[./-](\d{1,2})[./-](\d{4})', raw)
@@ -442,7 +448,8 @@ def convert_html_records(records: list[dict], out: Path) -> int:
 
 # ---------- extraction ----------
 
-PROMPT = """You read one document (an email plus any attachment text or file) for a Maltese sole trader's VAT bookkeeping.
+HOME = 'MT'  # set from the rules at start (main); only used for the wording of the AI prompts
+PROMPT = """You read one document (an email plus any attachment text or file) for a {trader} sole trader's VAT bookkeeping.
 Report only what the document shows. Do not judge whether VAT is deductible. Reply with ONLY a JSON object:
 {{"is_financial_document": bool,
  "doc_type": "tax_invoice|simplified_invoice|fiscal_receipt|order_confirmation|quotation|payment_receipt|statement|fee_schedule|other",
@@ -523,7 +530,7 @@ def unreadable_file(attachments, att_text: str):
 
 
 def extract_ai(client, meta: dict, body: str, att_text: str, binary=None) -> dict:
-    content = [{'type': 'text', 'text': PROMPT.format(body=body[:4000], attachments=att_text[:8000] or ('(attached file)' if binary else '(none)'), **meta)}]
+    content = [{'type': 'text', 'text': PROMPT.format(trader=country(HOME), body=body[:4000], attachments=att_text[:8000] or ('(attached file)' if binary else '(none)'), **meta)}]
     if binary:
         kind, mime = MEDIA[binary[0]]
         content.insert(0, {'type': kind, 'source': {'type': 'base64', 'media_type': mime, 'data': base64.b64encode(binary[1]).decode()}})
@@ -548,6 +555,8 @@ INVNO_RE = re.compile(r'(?:invoice|factuur|rechnung)\s*(?:no\.?|number|nr\.?|#)\
 
 
 def to_number(raw: str) -> float | None:
+    if re.fullmatch(r'\d{1,3}([.,])\d{3}(\1\d{3})*', raw):  # "16,200" or "1.234.567": groups of three are thousands, money has no 3 decimals
+        return float(re.sub(r'[.,]', '', raw))
     raw = raw.replace('.', '').replace(',', '.') if raw.rfind(',') > raw.rfind('.') else raw.replace(',', '')
     try:
         return float(raw)
@@ -770,7 +779,7 @@ def expand_bolt_reports(ledger: dict, out: Path, period=None) -> int:
 # ---------- VAT triage: eligibility, VAT amount, duplicates, folders ----------
 
 BUCKET_DIRS = {'main': '', 'noVAT': 'noVAT', 'no_amount': 'no_amount', 'needs_review': 'needs_review', 'duplicates': 'duplicates'}
-VENDOR_PROMPT = """For each supplier name below (with sample email subjects) decide whether a Maltese VAT-registered
+VENDOR_PROMPT = """For each supplier name below (with sample email subjects) decide whether a {trader} VAT-registered
 freelancer could claim input VAT on a typical purchase from it. deductible=false: groceries, meat, supermarkets,
 restaurants, food delivery, entertainment, hotels, personal goods (tobacco, clothing, gifts), banks and card
 statements, newsletters and marketing. deductible=true: software, hosting, telecom, equipment, professional services,
@@ -806,7 +815,7 @@ def classify_vendors(client, docs: list[dict], out: Path) -> dict:
             chunk = names[i:i + 60]
             items = '\n'.join(f'- {n} | ' + ' / '.join(x[:60] for x in new[n][:2]) for n in chunk)
             try:
-                got = ask_json(client, VENDOR_PROMPT.format(items=items), 4000)
+                got = ask_json(client, VENDOR_PROMPT.format(trader=country(HOME), items=items), 4000)
             except Exception as e:
                 logger.warning('Vendor classification failed for a batch of %d: %s', len(chunk), e)
                 continue
@@ -929,7 +938,9 @@ def mark_duplicates(docs: list[dict], ledger_keys: dict) -> int:
         if not first and tot is not None:
             for hit, hinv in seen_amt[(v, tot, cur)]:
                 loose = r.get('doc_type') in NOT_TAX_DOCS or hit.get('doc_type') in NOT_TAX_DOCS
-                trusted = {'bolt_csv', 'manual'} & {r.get('source'), hit.get('source')}
+                # a hand-collected copy against an emailed one may carry another number (order confirmation / POS invoice);
+                # two hand-collected files with two different numbers are two invoices (two subscriptions billed the same day)
+                trusted = r.get('source') != hit.get('source') and {'bolt_csv', 'manual'} & {r.get('source'), hit.get('source')}
                 va, vb = r.get('vat_amount'), hit.get('vat_amount')
                 if gap(hit, r) > (3 if loose else 0):
                     continue
@@ -1015,6 +1026,11 @@ TREATMENT_BUCKET = {'domestic_input': 'main', 'oss_risk': 'main', 'reverse_charg
                     'duplicate': 'duplicates', 'needs_review': 'needs_review'}
 ECB_URL = 'https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist.xml'
 VIES_URL = 'https://ec.europa.eu/taxation_customs/vies/rest-api/ms/{cc}/vat/{n}'
+# The country of the VAT registration (home_country in output/decisions.yml, else rules.yml). One output folder is one
+# registration: keep a second country in its own folder (--out / BOOKKEEPER_OUT) with its own decisions.yml.
+COUNTRIES = {'MT': {'name': 'Malta', 'adj': 'Maltese', 'form': 'VAT FORM 003/2011', 'portal': 'the MTCA portal'},
+             'NL': {'name': 'the Netherlands', 'adj': 'Dutch', 'form': 'Aangifte omzetbelasting', 'portal': 'Mijn Belastingdienst Zakelijk'}}
+country = lambda home, key='adj': COUNTRIES.get(home, {}).get(key, home)
 
 
 def r2(x):
@@ -1033,15 +1049,26 @@ def load_rules(out: Path) -> dict:
     path = out / 'decisions.yml'
     dec = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
     rules['suppliers'] = (dec.get('suppliers') or []) + (rules.get('suppliers') or [])
+    rules['home_country'] = home = str(dec.get('home_country') or rules.get('home_country') or 'MT').upper()
+    rules['standard_rate'] = ((rules.get('vat_rates') or {}).get(home) or [rules.get('standard_rate', 18)])[0]  # the standard rate is listed first
+    rules.update((rules.get('countries') or {}).get(home) or {})  # e.g. the asset classes of that country
     apath = out / 'review_answers.yml'  # written by the review page (--review); decisions.yml wins over it
     ans = (yaml.safe_load(apath.read_text()) or {}) if apath.exists() else {}
     rules['documents'] = {norm_no(k): v for k, v in {**(ans.get('documents') or {}), **(dec.get('documents') or {})}.items()}
     rules['ignored_payments'] = set(ans.get('ignored_payments') or [])
     rules['payment_links'] = ans.get('payment_links') or {}  # payment id -> doc_id, set by the owner in the portal
     rules['registration_date'] = str(dec.get('registration_date') or rules.get('registration_date') or '0000-00-00')
+    rules['registration_end'] = str(dec.get('registration_end') or '9999-99-99')  # last day of the VAT registration, when it was given up
     rules['credit_brought_forward'] = dec.get('credit_brought_forward') or {}
     rules['ignore_payments'] = dec.get('ignore_payments') or []
-    rules['vat_number'] = norm_no(dec.get('vat_number') or os.environ.get('BOOKKEEPER_VAT_NUMBER'))
+    own = dec.get('income_tax') or {}  # the year's working paper: tax status, other income, and which purchases are expenses, private or assets
+    rules['income_tax_own'] = own
+    rules['income_tax_documents'] = {**(ans.get('income_tax') or {}), **{norm_no(k): v for k, v in (own.get('documents') or {}).items()}}
+    rules['assets'] = dec.get('assets') or []
+    own_vat = dec.get('vat_number') or os.environ.get('BOOKKEEPER_VAT_NUMBER') or []  # one number, or a list: the number on
+    own_vat = own_vat if isinstance(own_vat, list) else [own_vat]                       # invoices can differ from the one on returns
+    rules['vat_numbers'] = {norm_no(v) for v in own_vat if norm_no(v)}
+    rules['vat_number'] = norm_no(own_vat[0]) if own_vat else ''
     return rules
 
 
@@ -1108,12 +1135,25 @@ def vies_check(vat_no, country, cache: dict) -> str:
     return f'{"valid" if hit["valid"] else "INVALID"} ({hit["checked"]})'
 
 
+NOT_REGISTERED = ('pre_registration', 'post_registration')
+
+
+def unregistered(day: str, rules: dict):
+    """(treatment, reason) when the document is dated outside the VAT registration, else None."""
+    if day < rules['registration_date']:
+        return 'pre_registration', 'dated before the VAT registration'
+    if day > rules.get('registration_end', '9999-99-99'):
+        return 'post_registration', f'dated after the VAT registration ended on {rules["registration_end"]}'
+    return None
+
+
 def build_row(key: str, rec: dict, rules: dict, vendors: dict, fx) -> dict:
     """One table row from a ledger record: checked amounts, EUR values, treatment (first matching rule) and review reasons.
     The record itself is not changed. Nothing here is a tax decision: uncertain cases go to needs_review."""
     why, risk = [], []
     sup = supplier_rule(rules, rec.get('vendor'))
     home, std = rules.get('home_country', 'MT'), rules.get('standard_rate', 18)
+    adj = country(home)
     gross, net, vat, rate = (num(rec.get(k)) for k in ('total_amount', 'net_amount', 'vat_amount', 'vat_rate'))
     cur = str(rec.get('currency') or '').upper() or None
     day = rec.get('date') or ''
@@ -1174,7 +1214,7 @@ def build_row(key: str, rec: dict, rules: dict, vendors: dict, fx) -> dict:
     vend = vendors.get(rec.get('vendor')) or {}
     # The buyer VAT number counts only if it is the owner's own (decisions.yml vat_number), never the supplier's printed twice
     buyer = norm_no(rec.get('buyer_vat'))
-    buyer_ok = bool(buyer) and buyer != norm_no(rec.get('supplier_vat')) and (not rules.get('vat_number') or buyer == rules['vat_number'])
+    buyer_ok = bool(buyer) and buyer != norm_no(rec.get('supplier_vat')) and (buyer in own_vat if (own_vat := rules.get('vat_numbers') or {rules.get('vat_number')} - {None, ''}) else True)
     business = buyer_ok or bool(sup.get('business')) or vend.get('deductible') is True
     by_id = rules['documents'].get(norm_no(key))
     by_no = rules['documents'].get(norm_no(rec.get('invoice_number')))
@@ -1186,16 +1226,15 @@ def build_row(key: str, rec: dict, rules: dict, vendors: dict, fx) -> dict:
     elif by_no and by_no.get('treatment'):
         t, reason = by_no['treatment'], f'owner decision: {by_no.get("note", "")}'
     elif not dt:
-        t, reason = ('pre_registration', 'dated before the VAT registration') if day < rules['registration_date'] else \
-                    ('needs_review', 'document facts not read yet (run with the AI configured)')
+        t, reason = unregistered(day, rules) or ('needs_review', 'document facts not read yet (run with the AI configured)')
     elif dt in ('statement', 'fee_schedule', 'other'):
         t, reason = 'not_a_purchase', f'{dt}, not an invoice'
     elif gross is None:
         t, reason = 'needs_review', 'no amount could be read'
     elif gross == 0:
         t, reason = 'not_a_purchase', 'zero amount'
-    elif day < rules['registration_date']:
-        t, reason = 'pre_registration', 'dated before the VAT registration'
+    elif unregistered(day, rules):
+        t, reason = unregistered(day, rules)
     elif dt in ('quotation', 'order_confirmation', 'payment_receipt'):
         t, reason = 'no_tax_invoice', f'{dt.replace("_", " ")}: only a tax invoice supports input VAT'
     elif sup.get('treatment'):
@@ -1205,13 +1244,13 @@ def build_row(key: str, rec: dict, rules: dict, vendors: dict, fx) -> dict:
     elif vend.get('deductible') is False and not sup.get('business'):
         t, reason = 'personal', f'supplier judged not a business cost: {vend.get("reason", "")}'
     elif has_vat and vc and vc != home:
-        t, reason = 'foreign_vat', f'{vc} VAT, not deductible in Malta'
+        t, reason = 'foreign_vat', f'{vc} VAT, not deductible in {country(home, "name")}'
     elif has_vat and sc and sc != home and (vc == home or rate == std):
-        t, reason = ('oss_risk', f'Maltese VAT charged by a {sc} supplier (OSS, consumer-style invoice)') if business else \
-                    ('needs_review', f'Maltese VAT charged by a {sc} supplier (OSS); business use not established')
+        t, reason = ('oss_risk', f'{adj} VAT charged by a {sc} supplier (OSS, consumer-style invoice)') if business else \
+                    ('needs_review', f'{adj} VAT charged by a {sc} supplier (OSS); business use not established')
         risk.append('OSS: deductibility doubtful')
     elif has_vat and sc and sc != home:
-        t, reason = 'foreign_vat', f'VAT at {rate or "?"}% charged by a {sc} supplier, not Maltese VAT'
+        t, reason = 'foreign_vat', f'VAT at {rate or "?"}% charged by a {sc} supplier, not {adj} VAT'
     elif rec.get('category') in BLOCKED_CATEGORIES:
         t, reason = 'blocked', f'{rec["category"]}: blocked category (confirm with the accountant)'
     elif not has_vat and sc and sc != home:
@@ -1231,9 +1270,9 @@ def build_row(key: str, rec: dict, rules: dict, vendors: dict, fx) -> dict:
     elif dt == 'fiscal_receipt':
         t, reason = 'no_tax_invoice', 'fiscal receipt: does not support an input VAT claim'
     elif not business:
-        t, reason = 'needs_review', 'Maltese VAT invoice, business use not established (add the supplier to decisions.yml)'
+        t, reason = 'needs_review', f'{adj} VAT invoice, business use not established (add the supplier to decisions.yml)'
     else:
-        t, reason = 'domestic_input', f'Maltese {rate or std:g}% tax invoice'
+        t, reason = 'domestic_input', f'{adj} {rate or std:g}% tax invoice'
         if not buyer_ok:
             risk.append('buyer VAT number not on the invoice')
         if dt == 'simplified_invoice' and (gross_eur or 0) > 100:
@@ -1253,7 +1292,7 @@ def build_row(key: str, rec: dict, rules: dict, vendors: dict, fx) -> dict:
             risk.append('read from a photo: check the amounts against the image')
     if t == 'needs_review':
         why.insert(0, reason)
-    if (num(rec.get('confidence')) or 0) < rules.get('min_confidence', MIN_CONFIDENCE) and t not in ('duplicate', 'pre_registration'):
+    if (num(rec.get('confidence')) or 0) < rules.get('min_confidence', MIN_CONFIDENCE) and t not in ('duplicate', *NOT_REGISTERED):
         why.append(f'confidence {rec.get("confidence")}')
     if rec.get('possible_duplicate_of') and t != 'duplicate':
         why.append(f'same amount within 3 days as {rec["possible_duplicate_of"]}: same purchase?')
@@ -1298,9 +1337,37 @@ def build_table(docs: list[dict], keys: dict, rules: dict, vendors: dict, out: P
     return rows
 
 
-def return_boxes(rows: list[dict]) -> dict:
-    """Malta VAT return figures in EUR. Box numbers follow the owner's Q3 2026 fill sheet: verify them against the portal form.
-    VAT is summed per invoice, never recomputed on the total."""
+def nl_boxes(rows: list[dict]) -> dict:
+    """Dutch VAT return (aangifte omzetbelasting) in whole euros: rubrieken 1a to 5c. Turnover boxes are keyed '1a', their
+    VAT '1a btw'. VAT is summed per invoice and rounded per box in the taxpayer's favour: VAT owed down, input VAT up
+    (the reverse-charge VAT is deducted at the amount declared). 1d, 1e, 2a and 3c are not calculated (NL_NOT_HANDLED)."""
+    import math
+    tot = lambda field, pred: sum(r[field] or 0 for r in rows if pred(r))
+    euro = lambda x: float(math.floor(x + 0.5 + 1e-9))   # turnover: nearest euro
+    down = lambda x: float(math.floor(x + 1e-9))         # VAT owed
+    up = lambda x: float(math.ceil(x - 1e-9))            # input VAT
+    b = {k: 0.0 for _, lines in NL_FORM for _, boxes in lines for k in boxes}
+    dom = lambda r: r['treatment'] == 'sale_domestic'
+    for box, pred in (('1a', lambda r: dom(r) and r['rate_pct'] == NL_SALE_RATES[0]), ('1b', lambda r: dom(r) and r['rate_pct'] == NL_SALE_RATES[1]),
+                      ('1c', lambda r: dom(r) and r['rate_pct'] not in NL_SALE_RATES)):
+        b[box], b[box + ' btw'] = euro(tot('net_eur', pred)), down(tot('vat_eur', pred))
+    for box, t in NL_SALE_BOX.items():
+        b[box] = euro(tot('net_eur', lambda r: r['treatment'] == t))
+    for box, t in (('4a', 'reverse_charge_non_eu'), ('4b', 'reverse_charge_eu')):
+        b[box], b[box + ' btw'] = euro(tot('net_eur', lambda r: r['treatment'] == t)), down(tot('rc_vat_eur', lambda r: r['treatment'] == t))
+    b['5a'] = sum(b[k] for k in NL_VAT_BOXES)
+    b['input'] = up(tot('vat_eur', lambda r: r['treatment'] in CLAIM))
+    b['input_without_oss'] = up(tot('vat_eur', lambda r: r['treatment'] == 'domestic_input'))
+    b['5b'] = b['input'] + b['4a btw'] + b['4b btw']
+    b['5c'] = b['5a'] - b['5b']
+    return b
+
+
+def return_boxes(rows: list[dict], home: str = 'MT') -> dict:
+    """VAT return figures in EUR for the home country. Malta: box numbers follow the owner's Q3 2026 fill sheet, verify them
+    against the portal form. VAT is summed per invoice, never recomputed on the total."""
+    if home == 'NL':
+        return nl_boxes(rows)
     tot = lambda field, *ts: r2(sum(r[field] or 0 for r in rows if r['treatment'] in ts))
     b = {'3': tot('net_eur', 'reverse_charge_eu'), '6': tot('rc_vat_eur', 'reverse_charge_eu'),
          '4': tot('net_eur', 'reverse_charge_non_eu'), '7': tot('rc_vat_eur', 'reverse_charge_non_eu')}
@@ -1323,10 +1390,11 @@ def return_boxes(rows: list[dict]) -> dict:
     return b
 
 
-def table_checks(rows: list[dict], label: str = '') -> list[tuple[str, bool, str]]:
+def table_checks(rows: list[dict], label: str = '', home: str = 'MT') -> list[tuple[str, bool, str]]:
     """Hard checks that must pass before a worksheet is handed to the owner: (check, passed, detail)."""
     used = [r for r in rows if r['treatment'] in CLAIM or r['treatment'] in RC]
-    b = return_boxes(rows)
+    b = return_boxes(rows, home)
+    rates = sale_rate_boxes(home)
     bad_sum = [r['doc_id'] for r in rows if None not in (r['net'], r['vat'], r['gross']) and abs(r['net'] + r['vat'] - r['gross']) > 0.011]
     no_eur = [r['doc_id'] for r in used if r['net_eur'] is None or (r['treatment'] in CLAIM and r['vat_eur'] is None)]
     ids = [(r['supplier'].lower().split()[0] if r['supplier'] else '', norm_no(r['invoice_no'])) for r in used if r['invoice_no']]
@@ -1334,18 +1402,53 @@ def table_checks(rows: list[dict], label: str = '') -> list[tuple[str, bool, str
     outside = [r['doc_id'] for r in used if re.fullmatch(r'\d{4}-Q[1-4]', label) and r['period'] != label]
     nofile = [r['doc_id'] for r in used if not r['source_file']]
     sales = [r for r in rows if is_sale(r) and (r['treatment'] in SALE_BOX or r['treatment'] == 'sale_domestic')]
-    sale_no_eur = [r['doc_id'] for r in sales if r['net_eur'] is None or (r['treatment'] == 'sale_domestic' and r['rate_pct'] not in SALE_RATE_BOX)]
+    sale_no_eur = [r['doc_id'] for r in sales if r['net_eur'] is None or (r['treatment'] == 'sale_domestic' and r['rate_pct'] not in rates and not (home == 'NL' and r['rate_pct']))]
     sale_nos = [norm_no(r['invoice_no']) for r in sales]
     sale_twice = sorted({n for n in sale_nos if n and sale_nos.count(n) > 1})
+    if home == 'NL':
+        rc_exact = sum(r['rc_vat_eur'] or 0 for r in rows if r['treatment'] in RC)
+        own = [('5a = the VAT of 1a to 1d, 2a, 4a and 4b', b['5a'] == sum(b[k] for k in NL_VAT_BOXES), f'{b["5a"]:.0f}'),
+               ('reverse-charge VAT (4a, 4b) is deducted in 5b at the same amount', abs(b['4a btw'] + b['4b btw'] - rc_exact) < 2 and b['5b'] == b['input'] + b['4a btw'] + b['4b btw'], '')]
+    else:
+        own = [('Box 4 = Box 11 and Box 7 = Box 15', b['4'] == b['11'] and b['7'] == b['15'], ''),
+               ('Box 17 = 0.00 (reverse charge nets out)', b['17'] == 0, f'{b["17"]:.2f}')]
     return [('net + VAT = gross on every row', not bad_sum, ', '.join(bad_sum)),
             ('every claimed row has EUR values', not no_eur, ', '.join(no_eur)),
             ('no document counted twice', not twice, ', '.join(twice)),
             ('every claimed row is dated inside the period', not outside, ', '.join(outside)),
-            ('every claimed row has its file', not nofile, ', '.join(nofile)),
-            ('Box 4 = Box 11 and Box 7 = Box 15', b['4'] == b['11'] and b['7'] == b['15'], ''),
-            ('Box 17 = 0.00 (reverse charge nets out)', b['17'] == 0, f'{b["17"]:.2f}'),
+            ('every claimed row has its file', not nofile, ', '.join(nofile))] + own + [
             ('every sale in the return has EUR values and a box', not sale_no_eur, ', '.join(sale_no_eur)),
             ('no sales invoice number is used twice', not sale_twice, ', '.join(sale_twice))]
+
+
+def box_lines(rows: list[dict], home: str, f: dict) -> list[tuple[str, str, str]]:
+    """(box, meaning, value) lines of the worksheet's box table, from the full form f of the home country."""
+    b = return_boxes(rows, home)
+    if home == 'NL':
+        n = lambda k: f'{f[k]:,.0f}'
+        return [('1a', 'Supplies / services taxed at the high rate: turnover / VAT', f'{n("1a")} / {n("1a btw")}'),
+                ('1b', 'Taxed at the low rate: turnover / VAT', f'{n("1b")} / {n("1b btw")}'),
+                ('1c', 'Taxed at other rates except 0%: turnover / VAT', f'{n("1c")} / {n("1c btw")}'),
+                ('3a', 'Supplies to countries outside the EU (export of goods)', n('3a')),
+                ('3b', 'Supplies / services to VAT-registered customers in the EU (also on the ICP statement)', n('3b')),
+                ('4a', 'Services from outside the EU, VAT reverse-charged to you: amount / VAT', f'{n("4a")} / {n("4a btw")}'),
+                ('4b', 'Services from EU countries, VAT reverse-charged to you: amount / VAT', f'{n("4b")} / {n("4b btw")}'),
+                ('5a', 'VAT owed', n('5a')),
+                ('5b', f'Input VAT: domestic {b["input"]:,.0f} (without the OSS items {b["input_without_oss"]:,.0f}) + reverse charge', n('5b')),
+                ('5c', 'To pay (negative: to get back)', n('5c'))]
+    return [('3 and 9a', 'EU reverse-charge services, net', fmt(b['3'])), ('6 and 13a', 'VAT on those', fmt(b['6'])),
+            ('4 and 11', 'Non-EU reverse-charge services, net', fmt(b['4'])), ('7 and 15', 'VAT on those', fmt(b['7'])),
+            ('5 / 8 and 12 / 16', 'Reverse-charge totals', f'{fmt(b["5"])} / {fmt(b["8"])}'),
+            ('31 / 37', 'Domestic purchases net / input VAT, with the OSS items', f'{fmt(b["31"])} / {fmt(b["37"])}'),
+            ('31 / 37', 'The same without the OSS items', f'{fmt(b["31_without_oss"])} / {fmt(b["37_without_oss"])}'),
+            ('17', 'Box 8 minus Box 16', fmt(b['17'])),
+            ('1', 'Sales to VAT-registered EU customers, the customer accounts for the VAT', fmt(b['1'])), ('2', 'Sales with the place of supply outside Malta', fmt(b['2'])),
+            ('18 / 23', 'Taxable sales at 18%, net / VAT', f'{fmt(b["18"])} / {fmt(b["23"])}'),
+            ('18a / 23a, 18b / 23b, 19 / 24', 'Taxable sales at 7%, 12%, 5%, net / VAT', f'{fmt(b["18a"])} / {fmt(b["23a"])}, {fmt(b["18b"])} / {fmt(b["23b"])}, {fmt(b["19"])} / {fmt(b["24"])}'),
+            ('20 / 21', 'Exports and exempt with credit / exempt without credit', f'{fmt(b["20"])} / {fmt(b["21"])}'),
+            ('22 / 25', 'Sales sub-total / output VAT', f'{fmt(b["22"])} / {fmt(b["25"])}'), ('26', 'Box 17 + Box 25', fmt(b['26'])),
+            ('42 / 43', 'Excess credit / tax due (with the OSS items, before credit brought forward)', f'{fmt(f["42"])} / {fmt(f["43"])}'),
+            ('44 / 45', 'Excess credit brought forward / tax payable', f'{fmt(f["44"])} / {fmt(f["45"])}')]
 
 
 def fmt(x) -> str:
@@ -1356,44 +1459,32 @@ def write_worksheet(qdir: Path, rows: list[dict], unpaid: list[dict] | None = No
     """<label>_VAT_worksheet.md: box values, hard checks, the claimed rows per section, reconciliations and the review queue.
     A working paper for the owner to check. The tool never files or submits anything."""
     label = qdir.name
-    b, checks = return_boxes(rows), table_checks(rows, label)
+    home = load_rules(qdir.parent)['home_country']
+    b, checks = return_boxes(rows, home), table_checks(rows, label, home)
     sec = lambda *ts: [r for r in rows if r['treatment'] in ts]
     brought, bf_note = brought_forward(qdir.parent, label)
-    f = return_form(rows, brought)
+    f = return_form(rows, brought, home)
     line = lambda r: (f'| {r["invoice_date"]} | {r["supplier"][:32]} | {r["invoice_no"]} | {r["currency"]} {fmt(r["gross"])} | {fmt(r["net_eur"])} | '
                       f'{fmt(r["rc_vat_eur"] if r["treatment"] in RC else r["vat_eur"])} | {r["fx_source"]} {r["fx_rate"] if r["fx_source"] else ""} | {r["vies_status"]} | {r["risk"]} |')
     head = '| Date | Supplier | Invoice | Gross | Net EUR | VAT EUR | FX | VIES | Risk |\n|---|---|---|---|---|---|---|---|---|'
     out = [f'# {label} VAT worksheet', '', f'Generated {datetime.now():%Y-%m-%d %H:%M}. Working paper only: the owner checks every figure, decides every open item '
-           'and files the return himself. Box numbers follow the Q3 2026 fill sheet; verify them against the portal form.', '',
-           '## Boxes (EUR)', '', '| Box | Meaning | Value |', '|---|---|---|',
-           f'| 3 and 9a | EU reverse-charge services, net | {fmt(b["3"])} |', f'| 6 and 13a | VAT on those | {fmt(b["6"])} |',
-           f'| 4 and 11 | Non-EU reverse-charge services, net | {fmt(b["4"])} |', f'| 7 and 15 | VAT on those | {fmt(b["7"])} |',
-           f'| 5 / 8 and 12 / 16 | Reverse-charge totals | {fmt(b["5"])} / {fmt(b["8"])} |',
-           f'| 31 / 37 | Domestic purchases net / input VAT, with the OSS items | {fmt(b["31"])} / {fmt(b["37"])} |',
-           f'| 31 / 37 | The same without the OSS items | {fmt(b["31_without_oss"])} / {fmt(b["37_without_oss"])} |',
-           f'| 17 | Box 8 minus Box 16 | {fmt(b["17"])} |',
-           f'| 1 | Sales to VAT-registered EU customers, the customer accounts for the VAT | {fmt(b["1"])} |', f'| 2 | Sales with the place of supply outside Malta | {fmt(b["2"])} |',
-           f'| 18 / 23 | Taxable sales at 18%, net / VAT | {fmt(b["18"])} / {fmt(b["23"])} |',
-           f'| 18a / 23a, 18b / 23b, 19 / 24 | Taxable sales at 7%, 12%, 5%, net / VAT | {fmt(b["18a"])} / {fmt(b["23a"])}, {fmt(b["18b"])} / {fmt(b["23b"])}, {fmt(b["19"])} / {fmt(b["24"])} |',
-           f'| 20 / 21 | Exports and exempt with credit / exempt without credit | {fmt(b["20"])} / {fmt(b["21"])} |',
-           f'| 22 / 25 | Sales sub-total / output VAT | {fmt(b["22"])} / {fmt(b["25"])} |', f'| 26 | Box 17 + Box 25 | {fmt(b["26"])} |',
-           f'| 42 / 43 | Excess credit / tax due (with the OSS items, before credit brought forward) | {fmt(f["42"])} / {fmt(f["43"])} |',
-           f'| 44 / 45 | Excess credit brought forward / tax payable | {fmt(f["44"])} / {fmt(f["45"])} |', ''] + ([bf_note, ''] if bf_note else []) + [
-           f'Rounding: {rules_std_note(b)}', '', '## Hard checks', '']
+           f'and files the return himself. {"Rubrieken of the " + country(home, "form") + ", whole euros" if home == "NL" else "Box numbers follow the Q3 2026 fill sheet"}; verify them against the portal form.', '',
+           '## Boxes (EUR)', '', '| Box | Meaning | Value |', '|---|---|---|'] + [f'| {box} | {meaning} | {value} |' for box, meaning, value in box_lines(rows, home, f)] + [''] + ([bf_note, ''] if bf_note else []) + [
+           f'Rounding: {rules_std_note(b, home)}', '', '## Hard checks', '']
     out += [f'- {"PASS" if ok else "**FAIL**"}: {name}{f" ({detail})" if detail and not ok else ""}' for name, ok, detail in checks]
-    for title, ts in (('A. Domestic input VAT', ('domestic_input',)), ('B. Reverse-charge services', RC), ('C. Risk items: Maltese VAT charged through OSS', ('oss_risk',))):
+    for title, ts in (('A. Domestic input VAT', ('domestic_input',)), ('B. Reverse-charge services', RC), (f'C. Risk items: {country(home)} VAT charged through OSS', ('oss_risk',))):
         part = sec(*ts)
         vat_field = 'rc_vat_eur' if ts == RC else 'vat_eur'
         out += ['', f'## {title}', '', head] + [line(r) for r in part] + \
                [f'| | **Total ({len(part)} documents)** | | | **{fmt(r2(sum(r["net_eur"] or 0 for r in part)))}** | **{fmt(r2(sum(r[vat_field] or 0 for r in part)))}** | | | |']
     sales = [r for r in rows if is_sale(r)]
     if sales:
-        box = lambda r: 'Box ' + (SALE_BOX.get(r['treatment']) or ' / '.join(SALE_RATE_BOX.get(r['rate_pct'], ('?',)))) if r['treatment'] in SALE_BOX or r['treatment'] == 'sale_domestic' else r['treatment'].replace('_', ' ')
+        box = lambda r: sale_box(r, home) or r['treatment'].replace('_', ' ')
         out += ['', f'## D. Sales ({len(sales)} invoices issued)', '', '| Date | Customer | Invoice | Gross | Net EUR | VAT EUR | Reported in | VIES | Payment |', '|---|---|---|---|---|---|---|---|---|']
         out += [f'| {r["invoice_date"]} | {r["supplier"][:32]} | {r["invoice_no"]} | {r["currency"]} {fmt(r["gross"])} | {fmt(r["net_eur"])} | {fmt(r["vat_eur"])} | {box(r)} | {r["vies_status"]} | {r["payment"]} |' for r in sales]
         recap, gaps = recap_statement(rows), sales_gaps(rows)
         if recap:
-            out += ['', '### Recapitulative statement (EU customers behind Box 1)', '', '| Country | VAT number | Customer | Kind | Net EUR |', '|---|---|---|---|---|'] + [f'| {" | ".join(x)} |' for x in recap]
+            out += ['', f'### Recapitulative statement ({"ICP: EU customers behind 3b" if home == "NL" else "EU customers behind Box 1"})', '', '| Country | VAT number | Customer | Kind | Net EUR |', '|---|---|---|---|---|'] + [f'| {" | ".join(x)} |' for x in recap]
         if gaps:
             out += ['', f'**Invoice numbers missing from the series: {", ".join(gaps)}.** Add them to output/sales/, or they belong to another quarter.']
     if unbilled:
@@ -1422,7 +1513,7 @@ def write_worksheet(qdir: Path, rows: list[dict], unpaid: list[dict] | None = No
         counts[r['treatment']][0] += 1
         counts[r['treatment']][1] += r['gross_eur'] or 0
     out += ['', '## All documents by treatment', '', '| Treatment | Documents | Gross EUR |', '|---|---|---|'] + [f'| {t} | {n} | {fmt(g)} |' for t, (n, g) in sorted(counts.items())]
-    queue = [r for r in rows if r['needs_review'] and r['treatment'] not in ('duplicate', 'pre_registration', 'not_a_purchase', 'not_a_sale')]
+    queue = [r for r in rows if r['needs_review'] and r['treatment'] not in ('duplicate', *NOT_REGISTERED, 'not_a_purchase', 'not_a_sale')]
     out += ['', f'## Review queue ({len(queue)}): the owner decides, the tool does not', '', '| Date | Supplier | Invoice | Gross | Treatment | Why |', '|---|---|---|---|---|---|']
     out += [f'| {r["invoice_date"]} | {r["supplier"][:32]} | {r["invoice_no"]} | {r["currency"]} {fmt(r["gross"])} | {r["treatment"]} | {r["review_reason"]} |'
             for r in sorted(queue, key=lambda r: (r['treatment'] not in CLAIM + RC, r['treatment'], r['invoice_date']))]
@@ -1431,7 +1522,10 @@ def write_worksheet(qdir: Path, rows: list[dict], unpaid: list[dict] | None = No
     (qdir / f'{label}_VAT_worksheet.md').write_text('\n'.join(out))
 
 
-def rules_std_note(b: dict) -> str:
+def rules_std_note(b: dict, home: str = 'MT') -> str:
+    if home == 'NL':
+        return ('VAT is summed per invoice, then each box is rounded to whole euros in your favour (VAT owed down, input VAT up). '
+                f'21% of 1a would be {fmt(r2(b["1a"] * 0.21))}, the invoice sum gives {b["1a btw"]:,.0f}.')
     return (f'VAT is summed per invoice. 18% of Box 31 would be {fmt(r2(b["31"] * 0.18))}, the invoice sum is {fmt(b["37"])}; '
             'a gap of a cent or two is expected, a larger one means a row is not at 18% or is misread.')
 
@@ -1463,13 +1557,18 @@ def write_summary(qdir: Path, rows: list[dict], unpaid: list[dict] | None = None
     (qdir / '.review.json').write_text(json.dumps({'rows': [{k: v for k, v in r.items() if not k.startswith('_')} for r in rows],
                                                    'unpaid': [{**t, 'id': payment_id(t)} for t in unpaid or []], 'unbilled': [{**t, 'id': payment_id(t)} for t in unbilled or []],
                                                    'statements': statements}))
-    b = return_boxes(rows)
+    home = load_rules(qdir.parent)['home_country']
+    b = return_boxes(rows, home)
     logger.info('%d documents (%d need review) -> %s', len(rows), sum(r['needs_review'] for r in rows), qdir)
-    logger.info('Domestic input: net %.2f, VAT %.2f (without OSS items: %.2f / %.2f). Reverse charge: net %.2f, VAT %.2f',
-                b['31'], b['37'], b['31_without_oss'], b['37_without_oss'], b['5'], b['8'])
-    if any(is_sale(r) for r in rows):
-        logger.info('Sales: Box 1 %.2f, Box 2 %.2f, taxable net %.2f, output VAT %.2f. Excess credit %.2f, tax due %.2f', b['1'], b['2'], b['22'], b['25'], b['42'], b['43'])
-    for name, ok, detail in table_checks(rows, qdir.name):
+    if home == 'NL':
+        logger.info('1a %.0f / %.0f, 3b %.0f, reverse charge 4a %.0f, 4b %.0f. VAT owed (5a) %.0f, input VAT (5b) %.0f, to pay (5c) %.0f',
+                    b['1a'], b['1a btw'], b['3b'], b['4a'], b['4b'], b['5a'], b['5b'], b['5c'])
+    else:
+        logger.info('Domestic input: net %.2f, VAT %.2f (without OSS items: %.2f / %.2f). Reverse charge: net %.2f, VAT %.2f',
+                    b['31'], b['37'], b['31_without_oss'], b['37_without_oss'], b['5'], b['8'])
+        if any(is_sale(r) for r in rows):
+            logger.info('Sales: Box 1 %.2f, Box 2 %.2f, taxable net %.2f, output VAT %.2f. Excess credit %.2f, tax due %.2f', b['1'], b['2'], b['22'], b['25'], b['42'], b['43'])
+    for name, ok, detail in table_checks(rows, qdir.name, home):
         if not ok:
             logger.warning('CHECK FAILED: %s %s', name, detail)
 
@@ -1618,15 +1717,38 @@ def statement_stats(folder: Path, txs: list[dict], unpaid: list[dict]) -> list[d
 # Malta VAT FORM 003/2011: where a sale is reported. Net box, VAT box (None = no output VAT).
 SALE_BOX = {'sale_eu_reverse_charge': '1', 'sale_outside_malta': '2', 'sale_export': '20', 'sale_exempt': '21'}
 SALE_RATE_BOX = {18: ('18', '23'), 7: ('18a', '23a'), 12: ('18b', '23b'), 5: ('19', '24')}
+# Dutch return: rubriek per sale treatment. Services to customers outside the EU and exempt supplies are in no rubriek.
+NL_SALE_RATES = (21, 9)
+NL_SALE_BOX = {'3a': 'sale_export', '3b': 'sale_eu_reverse_charge'}
+NL_VAT_BOXES = ('1a btw', '1b btw', '1c btw', '1d btw', '2a btw', '4a btw', '4b btw')
+
+
+def sale_rate_boxes(home: str) -> dict:
+    """VAT rate of a taxable domestic sale -> (turnover box, VAT box) of the home country's return."""
+    return {NL_SALE_RATES[0]: ('1a', '1a btw'), NL_SALE_RATES[1]: ('1b', '1b btw')} if home == 'NL' else SALE_RATE_BOX
+
+
+def sale_box(r: dict, home: str = 'MT') -> str:
+    """Where a sale row is reported ('Box 18 / 23', '3b'), or '' when it is in no box of the return."""
+    t = r['treatment']
+    if t == 'sale_domestic':
+        boxes = sale_rate_boxes(home).get(r.get('rate_pct')) or (('1c', '1c btw') if home == 'NL' and r.get('rate_pct') else ('?',))
+        return boxes[0] if home == 'NL' else 'Box ' + ' / '.join(boxes)
+    if home == 'NL':
+        return next((box for box, tr in NL_SALE_BOX.items() if tr == t), '')
+    return 'Box ' + SALE_BOX[t] if t in SALE_BOX else ''
+
+
 SALE_TREATMENTS = ('sale_domestic', 'sale_eu_reverse_charge', 'sale_outside_malta', 'sale_export', 'sale_exempt', 'not_a_sale')
 SALE_PAY_AFTER = 90  # a customer may pay this many days after the invoice date
-SALE_COLS = {'invoice_number': ('invoice number', 'invoice no', 'invoice no.', 'invoice #', 'invoice', 'number', 'no', 'invoice_no', 'invoice_number'),
+SALE_COLS = {'invoice_number': ('invoice number', 'invoice no', 'invoice #', 'invoice nr', 'invoice', 'number', 'no', 'invoice_no', 'invoice_number'),
              'date': ('invoice date', 'date', 'issue date', 'issued', 'invoice_date'),
              'vendor': ('customer', 'client', 'customer name', 'client name', 'name', 'bill to'),
              'customer_country': ('country', 'customer country', 'client country', 'customer_country'),
-             'customer_vat': ('customer vat', 'customer vat number', 'vat number', 'vat no', 'vat no.', 'vat id', 'customer_vat'),
-             'net_amount': ('net', 'net amount', 'subtotal', 'amount excl vat', 'amount excl. vat', 'amount'),
-             'vat_amount': ('vat', 'vat amount', 'tax', 'tax amount'), 'total_amount': ('gross', 'total', 'total amount', 'amount incl vat', 'amount incl. vat'),
+             'customer_vat': ('customer vat', 'customer vat number', 'vat number', 'vat no', 'vat id', 'customer_vat'),
+             'net_amount': ('net', 'net amount', 'subtotal', 'amount excl vat', 'total excl vat', 'excl vat', 'amount ex vat', 'total ex vat', 'amount'),
+             'vat_amount': ('vat', 'vat amount', 'vat due', 'tax', 'tax amount'),
+             'total_amount': ('gross', 'total', 'total amount', 'amount incl vat', 'total incl vat', 'incl vat', 'amount inc vat', 'total inc vat'),
              'vat_rate': ('vat rate', 'rate', 'vat %', 'vat_rate'), 'currency': ('currency',), 'supply': ('supply', 'type', 'kind'),
              'treatment': ('treatment',)}
 SALES_PROMPT = """You read one sales invoice or credit note that a sole trader (the seller) issued to a customer.
@@ -1651,16 +1773,20 @@ def read_sales_csv(path: Path) -> list[dict]:
         lines = path.read_text(encoding='utf-8-sig', errors='replace').splitlines()
         start = next(i for i, l in enumerate(lines[:20]) if 'date' in l.lower() and re.search(r'invoice|number|customer|client', l, re.I))
         rd = csv.DictReader(lines[start:], dialect=csv.Sniffer().sniff(lines[start], delimiters=',;\t'))
-        cols = {str(c).strip().lower(): c for c in rd.fieldnames or [] if c}
+        # "Total excl. VAT (€)" is matched as "total excl vat": brackets, currency signs and dots are not part of the name
+        cols = {' '.join(re.sub(r'\(.*?\)|[€$£.:]', ' ', str(c)).lower().split()): c for c in rd.fieldnames or [] if c}
     except (OSError, StopIteration, csv.Error):
         return []
     pick = {k: next((cols[n] for n in names if n in cols), None) for k, names in SALE_COLS.items()}
     if not pick['date'] or not pick['invoice_number'] or not (pick['net_amount'] or pick['total_amount']):
         return []
-    recs = []
-    for row in rd:
+    recs, rows = [], list(rd)
+    # 01/31/2025 can only be month first; a file is read one way throughout
+    parts = [re.fullmatch(r'(\d{1,2})[./-](\d{1,2})[./-]\d{2,4}', str(r.get(pick['date']) or '').strip()) for r in rows]
+    us = any(m and int(m[2]) > 12 for m in parts) and not any(m and int(m[1]) > 12 for m in parts)
+    for row in rows:
         get = lambda k: str(row.get(pick[k]) or '').strip() if pick[k] else ''
-        day = parse_date(get('date'))
+        day = parse_date(get('date'), us)
         amount = lambda k: bank_amount(get(k).rstrip('%'))
         if not day or not get('invoice_number') or (amount('net_amount') is None and amount('total_amount') is None):
             continue
@@ -1699,8 +1825,11 @@ def sale_row(key: str, rec: dict, rules: dict, fx) -> dict:
     As with purchases, nothing here is a tax decision: anything unclear goes to needs_review."""
     why = []
     home, std = rules.get('home_country', 'MT'), rules.get('standard_rate', 18)
+    adj, rates, nl = country(home), sale_rate_boxes(home), home == 'NL'
     gross, net, vat, rate = (num(rec.get(k)) for k in ('total_amount', 'net_amount', 'vat_amount', 'vat_rate'))
     cur, day = str(rec.get('currency') or '').upper() or None, rec.get('date') or ''
+    if rate and 0 < rate < 1:  # a rate read as a fraction (0.21): no VAT rate is below 1%
+        rate = r2(rate * 100)
     if gross is None and net is not None:
         vat = vat if vat is not None else r2(net * rate / 100) if rate else 0.0
         gross = r2(net + vat)
@@ -1745,21 +1874,21 @@ def sale_row(key: str, rec: dict, rules: dict, fx) -> dict:
     elif hint:
         t, reason = hint, 'treatment given in the sales list'
     elif has_vat:
-        t, reason = ('sale_domestic', f'{rate:g}% VAT charged') if rate in SALE_RATE_BOX else ('needs_review', f'VAT charged at {rate or "an unknown"}%, not a rate of the return form')
+        t, reason = ('sale_domestic', f'{rate:g}% VAT charged') if rate in rates or (nl and rate) else ('needs_review', f'VAT charged at {rate or "an unknown"}%, not a rate of the return form')
     elif not cc:
         t, reason = 'needs_review', 'no VAT charged and the customer country is unknown'
     elif cc == home:
-        t, reason = 'needs_review', 'no VAT charged to a Maltese customer: exempt supply (Box 21), or is the VAT missing?'
+        t, reason = 'needs_review', f'no VAT charged to a {adj} customer: ' + ('exempt, VAT reverse-charged to the customer (1e), or is the VAT missing?' if nl else 'exempt supply (Box 21), or is the VAT missing?')
     elif cc in EU and cvat:
         t, reason = 'sale_eu_reverse_charge', f'{"goods" if goods else "services"} to a VAT-registered {cc} customer without VAT: the customer accounts for it'
     elif cc in EU:
-        t, reason = 'needs_review', f'no VAT charged to a customer in {cc} without a VAT number: Maltese VAT (or OSS) normally applies to consumers'
+        t, reason = 'needs_review', f'no VAT charged to a customer in {cc} without a VAT number: {adj} VAT (or OSS) normally applies to consumers'
     else:
         t, reason = ('sale_export', f'goods to {cc}, outside the EU') if goods else ('sale_outside_malta', f'services to a {cc} customer, outside the EU')
     if t == 'needs_review':
         why.insert(0, reason)
     if t in SALE_BOX or t == 'sale_domestic':
-        if t == 'sale_domestic' and rate not in SALE_RATE_BOX:
+        if t == 'sale_domestic' and rate not in rates and not (nl and rate):
             why.append('taxable sale without a VAT rate of the form: it is in no box until the VAT is on the invoice')
         if net_eur is None:
             why.append('no EUR value')
@@ -1769,10 +1898,14 @@ def sale_row(key: str, rec: dict, rules: dict, fx) -> dict:
             why.append('customer VAT number missing: needed for the recapitulative statement')
     if (num(rec.get('confidence')) or 0) < rules.get('min_confidence', MIN_CONFIDENCE) and t != 'pre_registration':
         why.append(f'confidence {rec.get("confidence")}')
+    late = day > rules.get('registration_end', '9999-99-99')  # e.g. a credit note for an earlier invoice: there is no later return
+    if late and t not in ('not_a_sale', 'needs_review'):
+        why.append(f'dated after the VAT registration ended on {rules["registration_end"]}: reported in the last period, check that this is right')
     accepted = bool(by and by.get('accepted'))
     if accepted:
         why, reason = [], f'{reason} (checked by the owner{": " + by["note"] if by.get("note") else ""})'
-    y, m = (day[:4], int(day[5:7])) if valid_date(day) else ('', 1)
+    pday = sale_day(day, rules)
+    y, m = (pday[:4], int(pday[5:7])) if valid_date(pday) else ('', 1)
     return {'doc_id': key, 'direction': 'sale', 'supplier': rec.get('vendor') or '', 'supplier_vat': cvat, 'vies_status': '', 'doc_type': 'sales_invoice',
             'invoice_no': rec.get('invoice_number') or '', 'invoice_date': day, 'period': f'{y}-Q{(m - 1) // 3 + 1}' if y else '', 'currency': cur or '',
             'net': net, 'vat': vat, 'gross': gross, 'fx_rate': fx_rate, 'fx_source': fx_source, 'net_eur': net_eur, 'vat_eur': vat_eur, 'gross_eur': gross_eur,
@@ -1780,6 +1913,12 @@ def sale_row(key: str, rec: dict, rules: dict, fx) -> dict:
             'needs_review': bool(why), 'review_reason': '; '.join(dict.fromkeys(why)), 'duplicate_of': '', 'bucket': 'sales', 'category': '',
             'source': rec.get('source') or 'sales', 'source_file': ' | '.join(rec.get('files') or []), 'page': '', 'gmail_link': '', 'payment': '',
             '_rec': rec, '_country': cc, '_buyer_ok': False, '_accepted': accepted, '_goods': goods}
+
+
+def sale_day(day: str, rules: dict) -> str:
+    """The day that decides the period of an issued document: its own date, or the last day of the VAT registration when it
+    is dated later (the last return is the only one left to report it in)."""
+    return min(day, rules.get('registration_end', '9999-99-99')) if day else day
 
 
 def build_sales(ledger: dict, out: Path, qdir: Path, period, client, rules: dict) -> list[dict]:
@@ -1816,7 +1955,7 @@ def build_sales(ledger: dict, out: Path, qdir: Path, period, client, rules: dict
             ledger[key] = rec
         listed = by_no.get(norm_no(rec.get('invoice_number'))) if rec.get('invoice_number') else None
         target = listed or rec
-        if period and not period[0].isoformat() <= target['date'] <= period[1].isoformat():
+        if period and not period[0].isoformat() <= sale_day(target['date'], rules) <= period[1].isoformat():
             continue
         ext, data = manual_bytes(path)
         dest = qdir / 'sales' / (slug(path.stem, 80) + ext)
@@ -1827,7 +1966,7 @@ def build_sales(ledger: dict, out: Path, qdir: Path, period, client, rules: dict
             recs[key] = rec
     fx, vpath = FxRates(out), out / '_cache' / 'vies.json'
     cache = json.loads(vpath.read_text()) if vpath.exists() else {}
-    rows = [sale_row(k, r, rules, fx) for k, r in recs.items() if not period or period[0].isoformat() <= r['date'] <= period[1].isoformat()]
+    rows = [sale_row(k, r, rules, fx) for k, r in recs.items() if not period or period[0].isoformat() <= sale_day(r['date'], rules) <= period[1].isoformat()]
     for row in rows:
         if row['treatment'] == 'sale_eu_reverse_charge' and row['supplier_vat']:
             row['vies_status'] = vies_check(row['supplier_vat'], row['_country'], cache)
@@ -2062,9 +2201,11 @@ def build_packets(qdir: Path, rows: list[dict]) -> None:
     """<Q>_claimable.pdf: A domestic input VAT, B reverse-charge services, C risk items (OSS). <Q>_noVAT.pdf: everything
     else except duplicates. Both come from the same table rows as summary.csv, never from a separate filter."""
     sec = lambda *ts: [r for r in rows if r['treatment'] in ts and not is_sale(r)]
+    home = load_rules(qdir.parent)['home_country']
+    dom, rc = ('5b', '4a, 4b and 5b') if home == 'NL' else ('Boxes 31 / 37', 'Boxes 3 to 16')
     build_packet(qdir, f'{qdir.name}_claimable', f'{qdir.name}: documents behind the VAT return',
-                 [('A. Domestic input VAT (Boxes 31 / 37)', sec('domestic_input')), ('B. Reverse-charge services (Boxes 3 to 16)', sec(*RC)),
-                  ('C. Risk items: Maltese VAT charged through OSS (inside Boxes 31 / 37 only if the owner keeps them)', sec('oss_risk'))])
+                 [(f'A. Domestic input VAT ({dom})', sec('domestic_input')), (f'B. Reverse-charge services ({rc})', sec(*RC)),
+                  (f'C. Risk items: {country(home)} VAT charged through OSS (inside {dom} only if the owner keeps them)', sec('oss_risk'))])
     build_packet(qdir, f'{qdir.name}_noVAT', f'{qdir.name}: not claimed (by treatment)',
                  [(t.replace('_', ' '), sec(t)) for t in sorted({r['treatment'] for r in rows if not is_sale(r)} - set(CLAIM) - set(RC) - {'duplicate'})])
     build_packet(qdir, f'{qdir.name}_sales', f'{qdir.name}: sales invoices issued', [('Sales invoices with a file', [r for r in rows if is_sale(r) and r['source_file']])])
@@ -2088,6 +2229,22 @@ def restore_manual(rows: list[dict], qdir: Path, expenses: Path) -> None:
             logger.warning('Restored missing file for %s %s from %s', row['supplier'], row['invoice_no'], src)
 
 
+def own_invoices(rows: list[dict]) -> int:
+    """An invoice the owner issued can also arrive in the mailbox (a customer that issues it on the owner's behalf, or a
+    copy sent to oneself). With the same number and gross as a row of the sales list it is that sale, not a purchase:
+    its VAT is owed, never claimed. Marks those purchase rows not_a_purchase and returns how many."""
+    sales = {(norm_no(r['invoice_no']), abs(r['gross'] or 0)) for r in rows if is_sale(r) and r.get('invoice_no')}
+    hit = [r for r in rows if not is_sale(r) and r['treatment'] != 'duplicate' and (norm_no(r.get('invoice_no')), abs(r.get('gross') or 0)) in sales]
+    for r in hit:
+        r.update(treatment='not_a_purchase', reason='the same invoice number and amount is in your sales: an invoice you issued, counted there', bucket='noVAT',
+                 needs_review=False, review_reason='', rc_vat_eur=None, risk='')
+        if r.get('_rec') is not None:
+            r['_rec'].update(treatment='not_a_purchase', bucket='noVAT', needs_review=False, review_reason='')
+    if hit:
+        logger.info('%d emailed documents are your own sales invoices (same number and amount as in sales/): not counted as purchases', len(hit))
+    return len(hit)
+
+
 def finalize(records: list[dict], ledger: dict, ledger_path: Path, out: Path, qdir: Path, label: str, period, client, expenses: Path) -> None:
     """Manual documents + triage + the two merged PDFs + summaries and worksheet, for one scope. Gmail is not involved."""
     records = records + import_manual(ledger, out, qdir, label, period, client, expenses)
@@ -2097,11 +2254,17 @@ def finalize(records: list[dict], ledger: dict, ledger_path: Path, out: Path, qd
     restore_manual(rows, qdir, expenses)
     rules = load_rules(out)
     rows += build_sales(ledger, out, qdir, period, client, rules)
+    own_invoices(rows)
     ledger_path.write_text(json.dumps(ledger, indent=2))
     all_txs = txs = read_statements(out / 'statements')
     if period:  # payments of the quarter, plus the window in which its invoices can be paid
         lo, hi = (period[0] - timedelta(days=PAY_BEFORE)).isoformat(), (period[1] + timedelta(days=max(PAY_AFTER, SALE_PAY_AFTER))).isoformat()
         txs = [t for t in txs if lo <= t['date'] <= hi]
+    if period and re.fullmatch(r'\d{4}-Q[1-4]', label):  # the quarter before is matched first, so a payment that arrives in this quarter
+        m = int(label[:4]) * 4 + int(label[-1]) - 2      # for one of its invoices is not listed here as a payment without a document
+        prev = out / f'{m // 4}-Q{m % 4 + 1}' / '.review.json'
+        if prev.exists():
+            match_payments(json.loads(prev.read_text())['rows'], all_txs, rules)
     unpaid = match_payments(rows, txs, rules)
     unbilled = unmatched_income(txs, rules)
     if period:
@@ -2123,6 +2286,307 @@ def run_final(out: Path, label: str, client, expenses: Path) -> None:
     for r in records:
         adopt_files(r, out, qdir, period)
     finalize(records, ledger, ledger_path, out, qdir, label, period, client, expenses)
+
+
+# ---------- the year: income and expenses for the annual income tax return, from the built quarters ----------
+
+YEAR_LINES = ('expense', 'private')  # what the owner can answer for a purchase, next to 'asset:<class>'
+YEAR_NOTES = (
+    'Working paper, not a tax computation. It follows invoice dates, not payment dates, and uses the amounts without VAT where the VAT was claimed in a return (with VAT where it was not).',
+    'Not calculated: Class 2 social security contributions, deductions other than the business expenses listed, tax credits, the 10% part-time option, losses brought forward, and the layout of the return form itself.',
+    'Wear and tear is cost divided by the years of the asset class, a full share in the year of purchase: check the first year and private use with the accountant.',
+)
+
+
+def income_tax(chargeable: float, bands: list) -> float:
+    """Tax on a chargeable income with the 'rate and subtract' table of rules.yml: [[up to, rate %, subtract], ...]."""
+    for limit, rate, subtract in bands:
+        if limit is None or chargeable <= limit:
+            return max(r2(chargeable * rate / 100 - subtract), 0.0)
+    return 0.0
+
+
+NL_YEAR_NOTES = (
+    'Working paper, not a tax computation. It follows invoice dates, not payment dates, and uses the amounts without VAT where the VAT was claimed in a return (with VAT where it was not).',
+    'Not calculated: debtors, creditors and provisions at the year end, the investment deduction (KIA), the labour rebate below its phase-out, box 2 and box 3, a fiscal partner, the owner-occupied home, deductions other than gifts, losses and unused self-employed deduction of earlier years.',
+    'Wear and tear is cost divided by the years of the asset class (business assets 5 years, the fastest allowed), a full share in the year of purchase; residual value and the month of purchase are not taken into account. Check it and private use with the accountant.',
+)
+
+
+def nl_income_tax(profit: float, p: dict, own: dict | None = None) -> dict:
+    """Dutch income tax (box 1) and the health insurance contribution on the profit of a sole trader, with the parameters of
+    one year from rules.yml (nl_income_tax). Whole euros, rounded as the return does: deductions up, tax down.
+    own (decisions.yml, income_tax.years.<year>): hours_criterion, starter, gifts, other_income, provisional_tax_paid.
+    Returns the lines of the computation in order, and the totals."""
+    import math
+    own = own or {}
+    down, up = (lambda x: float(math.floor(x + 1e-9))), (lambda x: float(math.ceil(x - 1e-9)))
+    lines = [['Profit from the enterprise', float(round(profit))]]
+    profit = float(round(profit))
+    self_employed = 0.0
+    if own.get('hours_criterion'):
+        self_employed = min(float(p.get('self_employed_deduction') or 0) + (float(p.get('starter_deduction') or 0) if own.get('starter') else 0.0), max(profit, 0.0))
+        lines.append(['Self-employed deduction' + (' with the starter deduction' if own.get('starter') else ''), 0.0 - self_employed])
+    after = profit - self_employed
+    exemption = up(after * float(p.get('sme_exemption_pct') or 0) / 100) if after > 0 else 0.0
+    taxable_profit = after - exemption
+    lines += [[f'SME profit exemption {p.get("sme_exemption_pct")}%', 0.0 - exemption], ['Taxable profit', taxable_profit]]
+    other = float(round(own.get('other_income') or 0))
+    income = taxable_profit + other
+    if other:
+        lines.append(['Other box 1 income (decisions.yml)', other])
+    gifts, gift_deduction = float(own.get('gifts') or 0), 0.0
+    if gifts:
+        g = p.get('gifts') or {}
+        threshold = max(down(income * float(g.get('threshold_pct', 1)) / 100), float(g.get('threshold_min', 60)))
+        gift_deduction = max(min(up(gifts - threshold), up(income * float(g.get('cap_pct', 10)) / 100)), 0.0)
+        lines.append([f'Gifts {gifts:,.0f} less the threshold {threshold:,.0f}, at most {g.get("cap_pct", 10)}% of the income', 0.0 - gift_deduction])
+    taxable = max(income - gift_deduction, 0.0)
+    lines.append(['Taxable income from work and home (box 1)', taxable])
+    tax, low = 0.0, 0.0
+    for limit, rate in p['bands']:  # [[up to, income tax %], ...]; the last band has no limit
+        part = max(min(taxable, limit if limit is not None else taxable) - low, 0.0)
+        if part:
+            piece = down(part * rate / 100)
+            tax += piece
+            lines.append([f'Income tax {rate:g}% on {part:,.0f}', piece])
+        low = limit if limit is not None else low
+    corr = p.get('deduction_cap') or {}  # deductions count at the capped rate only, for the part of the income in the top band
+    a = self_employed + exemption + gift_deduction
+    c = min(a, max(taxable + a - float(corr.get('threshold') or 0), 0.0)) if corr else 0.0
+    if c:
+        piece = down(c * float(corr['correction_pct']) / 100)
+        tax += piece
+        lines.append([f'Rate adjustment for deductions {corr["correction_pct"]:g}% on {c:,.0f}', piece])
+    base = min(taxable, float(p.get('premium_limit') or 0))
+    premiums = down(base * float(p.get('premium_pct') or 0) / 100)
+    lines.append([f'National insurance premiums {p.get("premium_pct")}% on {base:,.0f}', premiums])
+    rebates = 0.0
+    for name, key, basis in (('General levy rebate', 'general_rebate', taxable), ('Labour rebate', 'labour_rebate', profit + other)):
+        table = p.get(key)  # [[income from, amount at that income, % of the income above it], ...]
+        seg = next((x for x in reversed(table or []) if basis >= x[0]), None)
+        amount = max(down(seg[1] + (basis - seg[0]) * seg[2] / 100), 0.0) if seg else 0.0
+        amount = min(amount, tax + premiums - rebates)  # a rebate never takes the tax below zero
+        if table:
+            lines.append([name if seg else f'{name}: not calculated for an income below {table[0][0]:,.0f}, so the tax here is too high', 0.0 - amount])
+            rebates += amount
+    total = tax + premiums - rebates
+    zvw = down(min(max(taxable_profit, 0.0), float(p.get('zvw_max_income') or 0)) * float(p.get('zvw_pct') or 0) / 100)
+    lines += [['Income tax and national insurance premiums', total], [f'Health insurance contribution (Zvw) {p.get("zvw_pct")}%', zvw]]
+    paid = float(own.get('provisional_tax_paid') or 0)
+    return {'status': 'Dutch box 1', 'lines': lines, 'taxable_profit': taxable_profit, 'chargeable': taxable, 'other_income': other, 'income_tax': tax,
+            'premiums': premiums, 'rebates': rebates, 'tax': total, 'zvw': zvw, 'provisional_tax_paid': paid, 'balance': total + zvw - paid}
+
+
+def nl_supplementation(out: Path, year: int, by_quarter: dict) -> dict | None:
+    """The year's VAT again from all rows of its quarters, against what the quarterly returns declared (5c in
+    output/filed.json; a quarter that is not there counts at the figure of this tool). The difference is the yearly
+    supplementation (suppletie). None when no quarter of the year is built."""
+    if not by_quarter:
+        return None
+    try:
+        filed = json.loads((out / 'filed.json').read_text())
+    except (OSError, ValueError):
+        filed = {}
+    year_boxes = nl_boxes([r for rows in by_quarter.values() for r in rows])
+    quarters = []
+    for label, rows in sorted(by_quarter.items()):
+        own = (filed.get(label) or {}).get('5c')
+        quarters.append({'label': label, 'declared': float(own) if own is not None else nl_boxes(rows)['5c'], 'filed': own is not None})
+    declared = sum(q['declared'] for q in quarters)
+    diff = year_boxes['5c'] - declared
+    note = ('No difference with the quarterly returns.' if not diff else
+            'A correction of EUR 1,000 or less may go in the next return; you may also file a supplementation.' if abs(diff) <= 1000 else
+            'Above EUR 1,000 a supplementation form is required, within 8 weeks of finding the difference.')
+    return {'note': note, 'year': {k: year_boxes[k] for k in ('1a', '1a btw', '1b', '1b btw', '3a', '3b', '4a', '4a btw', '4b', '4b btw', '5a', '5b', '5c')},
+            'quarters': quarters, 'declared': declared, 'difference': year_boxes['5c'] - declared}
+
+
+def compare_filed(out: Path) -> list[dict]:
+    """Every return in <out>/filed.json against the figures of this tool, one entry per filed period:
+    {period, built, missing, lines: [{box, filed, tool, difference, note, rows}]}. "2025-Q4" is compared with its built
+    quarter; "2025" (a yearly return or supplementation) with all rows of its four quarters. `note` is the explanation
+    the owner recorded under "_explained": {period: {box: text}}; `rows` are the documents the tool counted in a box
+    that differs. Nothing is changed: this is the check that the tool reproduces returns that were really filed."""
+    try:
+        filed = json.loads((out / 'filed.json').read_text())
+    except (OSError, ValueError):
+        return []
+    home, explained, result = load_rules(out)['home_country'], filed.get('_explained') or {}, []
+    for period, want in sorted((k, v) for k, v in filed.items() if re.fullmatch(r'\d{4}(-Q[1-4])?', k) and isinstance(v, dict)):
+        labels = [period] if '-' in period else [f'{period}-Q{i}' for i in range(1, 5)]
+        missing = [q for q in labels if not (out / q / '.review.json').exists()]
+        rows = [r for q in labels if q not in missing for r in json.loads((out / q / '.review.json').read_text())['rows']]
+        got = {**return_boxes(rows, home), **(return_form(rows, brought_forward(out, period)[0], home) if '-' in period else {})} if rows else {}
+        lines = []
+        for box, value in want.items():
+            tool = got.get(box)
+            diff = None if tool is None or missing else r2(tool - float(value))
+            # the documents behind a box that differs: the first tag of a row names its box ("4b + 5b", "1a/1a btw")
+            name = box.split()[0]
+            counted = [r for r in rows if diff and name in re.split(r'[ +/]+', row_tags(r, home)[0][0])]
+            lines.append({'box': box, 'filed': float(value), 'tool': tool, 'difference': diff, 'note': (explained.get(period) or {}).get(box, ''),
+                          'rows': [{k: r.get(k) for k in ('supplier', 'invoice_no', 'invoice_date', 'treatment', 'net_eur', 'vat_eur', 'rc_vat_eur')} for r in counted]})
+        result.append({'period': period, 'built': bool(rows), 'missing': missing, 'lines': lines})
+    return result
+
+
+def write_comparison(out: Path) -> str:
+    """compare_filed() as a Markdown report (<out>/filed_comparison.md)."""
+    money = lambda v: '' if v is None else f'{v:,.2f}'
+    md, same, differ, open_ = [f'# Filed returns against this tool ({out.name})', ''], 0, 0, 0
+    for p in compare_filed(out):
+        md += [f'## {p["period"]}' + (f' (not built: {", ".join(p["missing"])})' if p['missing'] else ''), '', '| Box | Filed | Tool | Difference | Explained |', '|---|---:|---:|---:|---|']
+        for l in p['lines']:
+            md.append(f'| {l["box"]} | {money(l["filed"])} | {money(l["tool"])} | {money(l["difference"]) if l["difference"] else ""} | {l["note"]} |')
+            same, differ, open_ = same + (l['difference'] == 0), differ + bool(l['difference']), open_ + (l['difference'] is None)
+        for l in p['lines']:
+            if l['difference'] and l['rows']:
+                md += ['', f'Counted by the tool in {l["box"]}:', '', '| Date | Supplier / customer | Number | Treatment | Net | VAT |', '|---|---|---|---|---:|---:|']
+                md += [f'| {r["invoice_date"]} | {r["supplier"]} | {r["invoice_no"]} | {r["treatment"]} | {money(r["net_eur"])} | {money(r["vat_eur"] or r["rc_vat_eur"])} |'
+                       for r in sorted(l['rows'], key=lambda r: r['invoice_date'] or '')]
+        md.append('')
+    md[1:1] = ['', f'{same} boxes equal, {differ} differ, {open_} could not be compared (period not built, or a box this tool does not calculate).']
+    return '\n'.join(md) + '\n'
+
+
+def year_line(r: dict, rules: dict) -> tuple[str, float, str]:
+    """Where one row of the VAT table goes in the year's profit: (line, EUR amount, why). Lines: income, expense, asset:<class>,
+    private, open (not counted until the owner answers), '' (not a document of the year: duplicates, not a purchase / sale).
+    The owner's answer (income_tax documents in decisions.yml, else the portal's) wins; the rest follows the VAT treatment."""
+    t, net, gross = r['treatment'], r.get('net_eur'), r.get('gross_eur')
+    if t in ('duplicate', 'not_a_purchase', 'not_a_sale'):
+        return '', 0.0, ''
+    if is_sale(r):
+        amount = net if net is not None else r2((gross or 0) - (r.get('vat_eur') or 0)) if gross is not None else None
+        return ('income', amount, 'invoice issued' + (' (its VAT box is still open)' if t == 'needs_review' else '')) if amount is not None else ('open', 0.0, 'sale without an EUR amount')
+    cost = net if t in CLAIM and net is not None else gross if gross is not None else net  # VAT that was not claimed is part of the cost
+    own = rules.get('income_tax_documents') or {}
+    answer = own.get(r['doc_id']) or own.get(norm_no(r.get('invoice_no')))
+    if answer in YEAR_LINES or str(answer).startswith('asset:') and str(answer)[6:] in (rules.get('wear_and_tear_years') or {}):
+        return answer, cost or 0.0, 'your answer'
+    if cost is None:
+        return 'open', 0.0, 'no EUR amount'
+    if t == 'personal':
+        return 'private', cost, r.get('reason') or 'personal'
+    if t in NOT_REGISTERED:
+        return 'open', cost, f'dated {"before" if t == "pre_registration" else "after"} the VAT registration: a business cost of the year?'
+    if t == 'needs_review':
+        return 'open', cost, 'not classified for VAT yet (Review tab)'
+    if t == 'blocked':
+        return 'open', cost, 'VAT is blocked for this category: a deductible business cost for income tax?'
+    business = t in CLAIM or supplier_rule(rules, r.get('supplier')).get('business')
+    if not business:
+        return 'open', cost, 'business use is not recorded for this supplier'
+    if r.get('category') in (rules.get('capital_hint_categories') or []) and cost >= (rules.get('capital_hint_eur') or float('inf')):
+        return 'open', cost, f'equipment of EUR {fmt(cost)}: an expense of the year, or an asset written off over several years?'
+    return 'expense', cost, 'VAT claimed, cost without VAT' if t in CLAIM else 'business supplier, VAT not claimed: cost with VAT'
+
+
+def year_figures(out: Path, year: int) -> dict:
+    """Income, expenses, wear and tear and the profit of one calendar year, from the quarters already built (their
+    .review.json), plus a tax estimate when rules.yml has the rates of that year. Nothing is read again or decided here:
+    every row keeps the line it was put on and why, and open rows are listed, not counted."""
+    rules = load_rules(out)
+    home, by_quarter = rules['home_country'], {}
+    classes, rows, quarters, assets = rules.get('wear_and_tear_years') or {}, [], [], []
+    for a in rules.get('assets') or []:  # assets bought before the tool was used, from decisions.yml
+        assets.append({'name': str(a.get('name') or ''), 'date': str(a.get('date') or ''), 'cost': float(a.get('cost') or 0), 'class': str(a.get('class') or ''), 'doc_id': ''})
+    for qdir in sorted(d for d in out.iterdir() if re.fullmatch(r'\d{4}-Q[1-4]', d.name) and (d / '.review.json').exists()):
+        table_rows = json.loads((qdir / '.review.json').read_text())['rows']
+        if qdir.name[:4] == str(year):
+            by_quarter[qdir.name] = table_rows
+        for r in table_rows:
+            line, amount, why = year_line(r, rules)
+            if line.startswith('asset:') and int(qdir.name[:4]) <= year:
+                assets.append({'name': f'{r["supplier"]} {r["invoice_no"]}'.strip(), 'date': r['invoice_date'], 'cost': amount, 'class': line[6:], 'doc_id': r['doc_id']})
+            if qdir.name[:4] == str(year) and line:
+                rows.append({'doc_id': r['doc_id'], 'quarter': qdir.name, 'date': r['invoice_date'], 'name': r['supplier'], 'invoice_no': r['invoice_no'], 'category': r.get('category') or '',
+                             'treatment': r['treatment'], 'line': line, 'amount': r2(amount), 'why': why, 'source_file': r.get('source_file') or '', 'sale': is_sale(r)})
+    total = lambda line, rs=None: r2(sum(r['amount'] for r in (rows if rs is None else rs) if r['line'] == line))
+    for n in range(1, 5):
+        label = f'{year}-Q{n}'
+        mine = [r for r in rows if r['quarter'] == label]
+        quarters.append({'label': label, 'built': (out / label / '.review.json').exists(), 'income': total('income', mine), 'expenses': total('expense', mine),
+                         'open': sum(r['line'] == 'open' for r in mine)})
+    for a in assets:
+        years = classes.get(a['class'])
+        first = int(a['date'][:4]) if valid_date(a['date']) else None
+        a['years'] = years
+        a['allowance'] = r2(a['cost'] / years) if years and first and first <= year < first + years else 0.0
+    by_cat = defaultdict(float)
+    for r in rows:
+        if r['line'] == 'expense':
+            by_cat[r['category'] or 'other'] += r['amount']
+    wear = r2(sum(a['allowance'] for a in assets))
+    profit = r2(total('income') - total('expense') - wear)
+    own = rules.get('income_tax_own') or {}
+    mine = (own.get('years') or {}).get(year) or (own.get('years') or {}).get(str(year)) or {}
+    status, other, paid = str(own.get('status') or 'single'), float(mine.get('other_income') or 0), float(mine.get('provisional_tax_paid') or 0)
+    table = (rules.get('income_tax_rates') or {}).get(year) or (rules.get('income_tax_rates') or {}).get(str(year)) or {}
+    notes, estimate = list(NL_YEAR_NOTES if home == 'NL' else YEAR_NOTES), None
+    missing = [q['label'] for q in quarters if not q['built']]
+    if missing:
+        notes.insert(0, 'Not built, so not in these figures: ' + ', '.join(missing) + '.')
+    nl = (rules.get('nl_income_tax') or {}).get(year) or (rules.get('nl_income_tax') or {}).get(str(year))
+    if home == 'NL' and nl:
+        estimate = nl_income_tax(profit, nl, mine)
+        if not mine.get('hours_criterion'):
+            notes.insert(0, 'The self-employed deduction is not applied: set income_tax.years.<year>.hours_criterion: true in output/decisions.yml if you worked 1,225 hours or more for the business.')
+    elif home == 'NL':
+        notes.insert(0, f'No tax estimate: rules.yml has no nl_income_tax parameters for {year}.')
+    elif status in table:
+        chargeable = max(r2(profit + other), 0.0)
+        tax = income_tax(chargeable, table[status])
+        estimate = {'status': status, 'other_income': other, 'chargeable': chargeable, 'tax': tax, 'provisional_tax_paid': paid, 'balance': r2(tax - paid)}
+    else:
+        notes.insert(0, f'No tax estimate: rules.yml has no income tax rates for {year} and status "{status}".')
+    return {'year': year, 'quarters': quarters, 'rows': rows, 'assets': [a for a in assets if a['allowance'] or a['date'][:4] == str(year)],
+            'by_category': sorted(([k, r2(v)] for k, v in by_cat.items()), key=lambda x: -x[1]),
+            'totals': {'income': total('income'), 'expenses': total('expense'), 'wear': wear, 'profit': profit, 'open': total('open'), 'private': total('private'),
+                       'open_count': sum(r['line'] == 'open' for r in rows)},
+            'estimate': estimate, 'notes': notes, 'classes': classes, 'complete': not missing,
+            'supplementation': nl_supplementation(out, year, by_quarter) if home == 'NL' else None}
+
+
+def write_year(out: Path, year: int) -> tuple[str, str]:
+    """The year's working paper as Markdown, and its rows as CSV (returned as text; --year writes them next to the quarters)."""
+    y = year_figures(out, year)
+    t, md = y['totals'], [f'# Income and expenses {year}: working paper for the income tax return', '']
+    md += [f'- {n}' for n in y['notes']] + ['', '## Result', '', '| | EUR |', '|---|---:|', f'| Income (invoices issued, without VAT) | {fmt(t["income"])} |',
+           f'| Expenses | {fmt(t["expenses"])} |', f'| Wear and tear | {fmt(t["wear"])} |', f'| **Profit** | **{fmt(t["profit"])}** |',
+           f'| Open, not counted ({t["open_count"]} documents) | {fmt(t["open"])} |', f'| Private, not counted | {fmt(t["private"])} |']
+    e = y['estimate']
+    if e and e.get('lines'):
+        md += ['', '## Tax estimate (Dutch box 1, whole euros)', '', '| | EUR |', '|---|---:|'] + [f'| {name} | {amount:,.0f} |' for name, amount in e['lines']]
+        md += [f'| Provisional assessments paid (decisions.yml) | {e["provisional_tax_paid"]:,.0f} |', f'| **Balance** | **{e["balance"]:,.0f}** |']
+    elif e:
+        md += ['', f'## Tax estimate ({e["status"].replace("_", " ")} rates)', '', '| | EUR |', '|---|---:|', f'| Profit | {fmt(t["profit"])} |', f'| Other income (decisions.yml) | {fmt(e["other_income"])} |',
+               f'| Chargeable income | {fmt(e["chargeable"])} |', f'| Tax at the {year} rates | {fmt(e["tax"])} |', f'| Provisional tax paid (decisions.yml) | {fmt(e["provisional_tax_paid"])} |',
+               f'| **Balance** | **{fmt(e["balance"])}** |']
+    sup = y.get('supplementation')
+    if sup:
+        b = sup['year']
+        md += ['', '## VAT of the whole year and the supplementation', '', '| | EUR |', '|---|---:|', f'| 1a turnover / VAT | {b["1a"]:,.0f} / {b["1a btw"]:,.0f} |',
+               f'| 3b to EU customers | {b["3b"]:,.0f} |', f'| 4a / 4b reverse charge, VAT | {b["4a btw"]:,.0f} / {b["4b btw"]:,.0f} |', f'| 5a VAT owed | {b["5a"]:,.0f} |',
+               f'| 5b input VAT | {b["5b"]:,.0f} |', f'| 5c for the year | {b["5c"]:,.0f} |']
+        md += [f'| Declared for {q["label"]} ({"filed.json" if q["filed"] else "not in filed.json: figure of this tool"}) | {q["declared"]:,.0f} |' for q in sup['quarters']]
+        md += [f'| **Supplementation: to pay, or to get back when negative** | **{sup["difference"]:,.0f}** |', '', sup['note']]
+    md += ['', '## Per quarter', '', '| Quarter | Built | Income | Expenses | Open |', '|---|---|---:|---:|---:|']
+    md += [f'| {q["label"]} | {"yes" if q["built"] else "NO"} | {fmt(q["income"])} | {fmt(q["expenses"])} | {q["open"]} |' for q in y['quarters']]
+    md += ['', '## Expenses by category', '', '| Category | EUR |', '|---|---:|'] + [f'| {k.replace("_", " ")} | {fmt(v)} |' for k, v in y['by_category']]
+    if y['assets']:
+        md += ['', '## Assets and wear and tear', '', '| Asset | Bought | Cost | Class | Years | This year |', '|---|---|---:|---|---:|---:|']
+        md += [f'| {a["name"]} | {a["date"]} | {fmt(a["cost"])} | {a["class"].replace("_", " ")} | {a["years"] or "?"} | {fmt(a["allowance"])} |' for a in y['assets']]
+    for line, head in (('open', 'Open: not counted until you answer'), ('private', 'Private: not counted')):
+        some = [r for r in y['rows'] if r['line'] == line]
+        if some:
+            md += ['', f'## {head}', '', '| Date | Supplier | Invoice | EUR | Why |', '|---|---|---|---:|---|'] + [f'| {r["date"]} | {r["name"]} | {r["invoice_no"]} | {fmt(r["amount"])} | {r["why"]} |' for r in some]
+    buf = __import__('io').StringIO()
+    w = csv.DictWriter(buf, fieldnames=['quarter', 'date', 'name', 'invoice_no', 'category', 'treatment', 'line', 'amount', 'why', 'source_file'], extrasaction='ignore')
+    w.writeheader()
+    w.writerows(y['rows'])
+    return '\n'.join(md) + '\n', buf.getvalue()
 
 
 # ---------- portal: the whole quarter on one local page (collect, upload, review, return) ----------
@@ -2156,10 +2620,29 @@ FORM = [('Intra-Community and non-EU trade', [
 FORM_NOT_HANDLED = ('9', '10', '13', '14', '27', '28', '29', '30', '31a', '31b', '32', '34', '35', '36', '37a', '37b', '38', '40', '41')
 
 
-def return_form(rows: list[dict], brought: float = 0.0) -> dict:
-    """Every box of VAT FORM 003/2011. Handled: sales (Boxes 1, 2, 18 to 26), reverse-charge services, services / overheads
-    at 18% and the credit brought forward. Goods for re-sale, capital goods, purchases at other rates and adjustments stay
-    0.00 (FORM_NOT_HANDLED)."""
+# Dutch aangifte omzetbelasting: turnover box '1a', its VAT '1a btw'. Amounts in whole euros.
+NL_FORM = [('1 Supplies and services in the Netherlands', [
+               ('1a Taxed at the high rate (21%)', ['1a', '1a btw']), ('1b Taxed at the low rate (9%)', ['1b', '1b btw']),
+               ('1c Taxed at other rates, except 0%', ['1c', '1c btw']), ('1d Private use', ['1d', '1d btw']),
+               ('1e Taxed at 0%, or not taxed with you (reverse-charged to the customer)', ['1e'])]),
+           ('2 Reverse charge within the Netherlands', [('2a Supplies / services where the VAT is reverse-charged to you', ['2a', '2a btw'])]),
+           ('3 Supplies to other countries', [
+               ('3a Supplies to countries outside the EU (export)', ['3a']), ('3b Supplies / services to countries inside the EU', ['3b']),
+               ('3c Installation / distance sales inside the EU', ['3c'])]),
+           ('4 Supplies from other countries', [
+               ('4a Supplies / services from countries outside the EU', ['4a', '4a btw']), ('4b Supplies / services from countries inside the EU', ['4b', '4b btw'])]),
+           ('5 Calculation', [('5a VAT owed (the VAT of 1 to 4)', ['5a']), ('5b Input VAT', ['5b']), ('5c Subtotal: to pay, or to get back when negative', ['5c'])])]
+NL_NOT_HANDLED = ('1d', '1d btw', '1e', '2a', '2a btw', '3c')
+form_def = lambda home: (NL_FORM, NL_NOT_HANDLED) if home == 'NL' else (FORM, FORM_NOT_HANDLED)
+
+
+def return_form(rows: list[dict], brought: float = 0.0, home: str = 'MT') -> dict:
+    """Every box of the home country's return form. Malta, VAT FORM 003/2011: sales (Boxes 1, 2, 18 to 26), reverse-charge
+    services, services / overheads at 18% and the credit brought forward; goods for re-sale, capital goods, purchases at
+    other rates and adjustments stay 0.00 (FORM_NOT_HANDLED). The Netherlands: see nl_boxes()."""
+    if home == 'NL':
+        b = nl_boxes(rows)
+        return {box: b[box] for _, lines in NL_FORM for _, boxes in lines for box in boxes}
     b = return_boxes(rows)
     f = {box: 0.0 for _, lines in FORM for _, boxes in lines for box in boxes}
     f.update({k: v for k, v in b.items() if k in f})
@@ -2175,7 +2658,10 @@ def brought_forward(out: Path, label: str) -> tuple[float, str]:
     return filed for the quarter before (output/filed.json)."""
     import yaml
     dpath, fpath = out / 'decisions.yml', out / 'filed.json'
-    own = ((yaml.safe_load(dpath.read_text()) or {}).get('credit_brought_forward') or {}) if dpath.exists() else {}
+    dec = (yaml.safe_load(dpath.read_text()) or {}) if dpath.exists() else {}
+    if str(dec.get('home_country') or '').upper() == 'NL':  # a Dutch refund is paid out, nothing is carried to the next return
+        return 0.0, ''
+    own = dec.get('credit_brought_forward') or {}
     if label in own:
         return float(own[label] or 0), 'Box 44 is credit_brought_forward in output/decisions.yml.'
     if not re.fullmatch(r'\d{4}-Q[1-4]', label):
@@ -2245,22 +2731,24 @@ ul.todo li{padding:8px 0;border-bottom:1px solid var(--line);display:flex;gap:10
 .dot{flex:none;width:20px;height:20px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:700;background:var(--warn2);color:var(--warn)}li.done .dot{background:var(--ok2);color:var(--ok)}
 ul.act{font-size:13px;max-height:260px;overflow:auto}ul.act li{padding:5px 0;border-bottom:1px solid var(--line)}ul.act li:last-child{border:0}ul.act .mut{display:block;font-size:11px}
 .note{border-left:3px solid var(--btn)}
+.snap{display:none}
+@media(max-width:900px){.snap{display:block;margin-bottom:14px}.snap button{width:100%;padding:14px;font-size:16px}button{padding:10px 14px}select,input[type=text]{font-size:16px}.tools input[type=text]{min-width:0;flex:1 1 100%}h2.t{font-size:20px}.box{min-width:130px}}
 #bar{position:sticky;bottom:0;background:var(--panel);border:1px solid var(--line);border-bottom:0;border-radius:14px 14px 0 0;box-shadow:0 -4px 16px rgba(16,24,40,.08);padding:12px 16px;margin-top:18px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
 </style>
 <div id=app><aside><div class=brand><span class=logo>B</span>Bookkeeper</div><label class=ql>Quarter<select id=q></select></label><nav id=nav></nav><div id=job></div>
-<div class=foot>Runs on this computer only. It never files or submits anything.</div></aside><main id=main></main></div><input type=file id=up_p hidden accept=".pdf,.png,.jpg,.jpeg,.heic,.heif">
+<div class=foot>Runs on this computer only. It never files or submits anything.</div></aside><main id=main></main></div><input type=file id=up_p hidden accept=".pdf,.png,.jpg,.jpeg,.heic,.heif"><input type=file id=up_c hidden accept="image/*" capture=environment>
 <script>
 const TOKEN = "__TOKEN__", CH = __CHOICES__, CHS = __SCHOICES__, FORM = __FORM__, NOT = __NOT__, NL = String.fromCharCode(10);
 const D0 = () => ({sort: 'invoice_date', dir: 1, q: '', tag: '', tr: '', id: '', f_invoice_date: '', f_supplier: '', f_doc_type: '', f_gross_eur: '', f_net_eur: '', f_vat: '', f_treatment: '', f_tags: '', f_payment: ''});
 const R0 = () => ({sort: 'gross_eur', dir: -1, q: '', flag: '', grp: 'open', by: 'supplier', f_invoice_date: '', f_supplier: '', f_gross_eur: '', f_vat: '', f_treatment: '', f_flags: ''});
 const V = {doc: D0(), rev: R0(), pay: {sort: 'amount', dir: -1}};
-let S = null, tab = 'overview', E = {}, P = {}, NOTE = [], sel = new Set(), psel = new Set(), shown = [], pshown = [], payFor = '', payKind = 'receipts', PIDS = {out: [], in: []}, G = {}, vis = [], pvis = [], last = '', plast = '';
+let S = null, tab = 'overview', E = {}, P = {}, Y = {}, NOTE = [], sel = new Set(), psel = new Set(), shown = [], pshown = [], payFor = '', payKind = 'receipts', PIDS = {out: [], in: []}, G = {}, vis = [], pvis = [], last = '', plast = '';
 const openG = new Set();
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money = x => x === null || x === '' || x === undefined ? '' : Number(x).toLocaleString('en', {minimumFractionDigits: 2, maximumFractionDigits: 2});
 const nice = s => String(s || '').replace(/_/g, ' ');
 const claimed = t => ['domestic_input','oss_risk','reverse_charge_eu','reverse_charge_non_eu'].includes(t);
-const live = r => !['duplicate','pre_registration','not_a_purchase','not_a_sale'].includes(r.treatment), isSale = r => r.direction === 'sale', isOpen = r => r.needs_review && live(r);
+const live = r => !['duplicate','pre_registration','post_registration','not_a_purchase','not_a_sale'].includes(r.treatment), isSale = r => r.direction === 'sale', isOpen = r => r.needs_review && live(r);
 const paid = r => /^[0-9]{4}/.test(r.payment || ''), vatOf = r => claimed(r.treatment) ? (r.rc_vat_eur ?? r.vat_eur) : r.vat_eur;
 const q = () => document.getElementById('q').value;
 const qname = l => { const [y, n] = l.split('-Q'); return `Q${n} ${y}`; };
@@ -2293,7 +2781,7 @@ const counts = (list, get) => { const c = {}; list.forEach(r => get(r).forEach(t
 const ansOf = id => E[id] || (a => a ? {v: a.treatment || (a.accepted ? 'accept' : ''), note: a.note || ''} : {v: '', note: ''})(S.answers[id]);
 const docLabel = r => `${r.invoice_date} · ${r.supplier} · ${r.currency} ${money(r.gross)}${r.invoice_no ? ' · ' + r.invoice_no : ''}`;
 async function load(label, keep){ S = await (await fetch('/api/state' + (label ? '?q=' + label : ''))).json();
-  if (!keep) { E = {}; P = {}; sel.clear(); psel.clear(); }
+  if (!keep) { E = {}; P = {}; Y = {}; sel.clear(); psel.clear(); }
   document.getElementById('q').innerHTML = S.quarters.map(x => `<option value="${x}" ${x===S.label?'selected':''}>${qname(x)}</option>`).join(''); draw(); job(); }
 document.getElementById('q').onchange = e => { NOTE = []; Object.assign(V.doc, D0()); Object.assign(V.rev, R0()); load(e.target.value).then(() => route(true)); };
 function draw(){
@@ -2302,9 +2790,10 @@ function draw(){
   const tabs = [['overview', 'Overview', '', ic('<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>')],
     ['review', 'Review', S.rows.filter(isOpen).length + S.unpaid.length + S.unbilled.length, ic('<path d="M9 11l3 3 8-8"/><path d="M20 12v7a1 1 0 01-1 1H5a1 1 0 01-1-1V5a1 1 0 011-1h10"/>')],
     ['documents', 'Documents', S.rows.length, ic('<path d="M14 3H7a1 1 0 00-1 1v16a1 1 0 001 1h10a1 1 0 001-1V7z"/><path d="M14 3v4h4M9 13h6M9 17h6"/>')],
-    ['return', 'VAT return', '', ic('<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 12h2M14 12h2M8 16h2M14 16h2"/>')]];
+    ['return', 'VAT return', '', ic('<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 12h2M14 12h2M8 16h2M14 16h2"/>')],
+    ['year', 'Year ' + S.year.year, S.year.totals.open_count || '', ic('<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>')]];
   document.getElementById('nav').innerHTML = tabs.map(([k, t, c, i]) => `<button class="${k===tab?'on':''}" onclick="tab='${k}';go()">${i}<span>${t}</span>${c !== '' ? `<em class="${k === 'review' && c ? 'hot' : ''}">${c}</em>` : ''}</button>`).join('');
-  document.getElementById('main').innerHTML = ({overview, review, documents, return: ret})[tab in {overview:1,review:1,documents:1,return:1} ? tab : 'overview']();
+  document.getElementById('main').innerHTML = ({overview, review, documents, return: ret, year: yr})[tab in {overview:1,review:1,documents:1,return:1,year:1} ? tab : 'overview']();
   if (keep) { const el = document.getElementById(keep[0]); if (el) { el.focus(); el.setSelectionRange(keep[1], keep[1]); } }
   lock();
 }
@@ -2314,6 +2803,7 @@ function overview(){
   const mark = {ok: ['ok', '✓'], review: ['why', '?'], new: ['why', '…'], bad: ['bad', '✗']};
   const flist = items => items.length ? `<ul class=files>${items.map(u => `<li><span class="${mark[u.state][0]}">${mark[u.state][1]}</span> <b>${esc(u.file)}</b> <span class="${u.state === 'bad' ? 'bad' : 'mut'}">${esc(u.status)}</span>${u.doc_id ? ` <a href="#documents" data-doc="${esc(u.doc_id)}">show</a>` : ''}</li>`).join('')}</ul>` : '';
   return title('Overview') + (NOTE.length ? `<div class="card note" style="margin-bottom:14px"><b>Last upload</b>${NOTE.map(x => `<div class="${x[0] ? 'ok' : 'bad'}">${x[0] ? '✓' : '✗'} ${esc(x[1])}</div>`).join('')}</div>` : '') + `
+  <div class="card snap"><button onclick="document.getElementById('up_c').click()">Take a photo of a receipt</button><p class="mut small">It is added to ${qname(S.label)} by the date on the receipt, and the build starts by itself.</p></div>
   <div class=two><div class=card><h3>To do <span>${S.todo.filter(t => t.done).length} of ${S.todo.length} done</span></h3>
   <div class=prog><i style="width:${Math.round(100 * S.todo.filter(t => t.done).length / (S.todo.length || 1))}%"></i></div>
   <ul class=todo>${S.todo.map(t => `<li class="${t.done ? 'done' : ''}"><span class=dot>${t.done ? '✓' : '!'}</span><span>${esc(t.text)}</span>
@@ -2335,16 +2825,12 @@ function overview(){
     <p class=mut>Reads new documents with the AI${S.has_key?'':' (not configured: only rules, no reading)'}, applies the rules, matches payments, writes the PDFs.</p><button onclick="run('final')">Build ${qname(S.label)}</button></div>
   </div>
   <h2>Result</h2><div class=grid>
-  <div class=card><span class=mut>Domestic input VAT (Box 31 / 37)</span><b class=big>${money(f['31'])} / ${money(f['37'])}</b><span class=mut>${n('domestic_input')} documents + ${n('oss_risk')} OSS risk items</span></div>
-  <div class=card><span class=mut>Reverse charge (Box 5 / 8)</span><b class=big>${money(f['5'])} / ${money(f['8'])}</b><span class=mut>${n('reverse_charge_eu')} EU, ${n('reverse_charge_non_eu')} non-EU</span></div>
-  <div class=card><span class=mut>Sales / output VAT (Box 25)</span><b class=big>${money(f['1'] + f['2'] + f['22'])} / ${money(f['25'])}</b><span class=mut>${S.rows.filter(isSale).length} invoices issued${f['1'] || f['2'] ? `, ${money(f['1'] + f['2'])} without Maltese VAT (Box 1 / 2)` : ''}</span></div>
-  <div class=card><span class=mut>${f['43']>0?'Tax payable (Box 45)':'Excess credit (Box 42)'}</span><b class=big>${money(f['43']>0?f['45']:f['42'])}</b>
-    <span class="${fails.length?'bad':'ok'}">${fails.length ? fails.length + ' check(s) failed' : 'All checks pass'}</span></div>
+  ${S.cards.map((c, i) => `<div class=card><span class=mut>${esc(c[0])}</span><b class=big>${esc(c[1])}</b>${i < S.cards.length - 1 ? `<span class=mut>${esc(c[2])}</span>` : `<span class="${fails.length?'bad':'ok'}">${fails.length ? fails.length + ' check(s) failed' : 'All checks pass'}</span>`}</div>`).join('')}
   <div class=card><span class=mut>Compared with the filed return</span><b class="big ${S.filed?(S.diff.length?'bad':'ok'):''}">${S.filed ? (S.diff.length ? S.diff.length + ' box(es) differ' : 'Identical') : 'No filed figures'}</b>
     <span class=mut>${S.filed ? 'output/filed.json' : 'Add the quarter to output/filed.json after filing'}</span></div></div>
   <h2>Downloads</h2><p>${S.downloads.map(d => `<a href="/download?q=${S.label}&f=${encodeURIComponent(d)}" target=_blank>${esc(d)}</a>`).join(' · ') || '<span class=mut>Nothing built yet.</span>'}</p>
   <h2>Log of the last run</h2><pre id=log>${esc((S.job.log||[]).slice(-60).join(NL)) || 'No run since the portal was started.'}</pre>
-  <p class="mut small">You sign in to the MTCA portal and submit yourself.</p>`;
+  <p class="mut small">You sign in to ${esc(S.country.portal)} and submit yourself.</p>`;
 }
 function review(){
   const v = V.rev, groups = {open: ['All open questions', isOpen], claimed: ['Claimed in the return, with a question', r => claimed(r.treatment) && isOpen(r)],
@@ -2435,13 +2921,38 @@ function documents(){
 function ret(){
   const f = S.form, filed = S.filed, cell = b => { const d = filed && Math.abs((filed[b] ?? 0) - f[b]) > 0.004;
     return `<span class=box><i>${b}</i> <b>${money(f[b])}</b>${filed ? (d ? ` <span class=bad>filed ${money(filed[b])}</span>` : ' <span class=ok>=</span>') : ''}${NOT.includes(b)?' <span class=mut>·</span>':''}</span>`; };
-  let h = title('VAT return') + `<p class=mut>VAT FORM 003/2011, in EUR. Working paper: check every figure on the MTCA portal form before you submit there yourself. Boxes marked · are not calculated by this tool (goods for re-sale, capital goods, purchases at other rates, adjustments) and stay 0.00.</p>` + S.form_notes.map(x => `<p class=why>${esc(x)}</p>`).join('');
+  let h = title('VAT return') + `<p class=mut>${esc(S.country.form)}, in EUR. Working paper: check every figure on the form of ${esc(S.country.portal)} before you submit there yourself. Boxes marked · are not calculated by this tool (${S.country.code === 'NL' ? 'private use, 0% and reverse-charged sales, domestic reverse charge, distance sales' : 'goods for re-sale, capital goods, purchases at other rates, adjustments'}) and stay 0.00.</p>` + S.form_notes.map(x => `<p class=why>${esc(x)}</p>`).join('');
   if (!S.built) h += '<p class=why><b>This quarter is not built yet: every box is 0.00. Use Build on the Overview tab.</b></p>';
   if (filed) h += `<p class="${S.diff.length?'bad':'ok'}"><b>${S.diff.length ? 'Differs from the filed return in box ' + S.diff.join(', ') : 'Every box equals the filed return.'}</b></p>`;
   for (const [sec, lines] of FORM) h += `<h2>${sec}</h2><div class=scroll><table class=form>` + lines.map(([l, bs]) => `<tr><td style="width:46%">${esc(l)}<td>${bs.map(cell).join('')}</tr>`).join('') + '</table></div>';
   h += '<h2>Checks</h2><div class=card><ul class=todo>' + S.checks.map(c => `<li class="${c[1] ? 'done' : ''}"><span class=dot>${c[1] ? '✓' : '!'}</span><span class="${c[1] ? '' : 'bad'}">${esc(c[0])}${c[1] || !c[2] ? '' : ' (' + esc(c[2]) + ')'}</span></li>`).join('') + '</ul></div>';
   return h;
 }
+function yr(){
+  const y = S.year, t = y.totals, e = y.estimate, cls = Object.keys(y.classes), open = y.rows.filter(r => r.line === 'open' || Y[r.doc_id] !== undefined || r.why === 'your answer'), n = Object.keys(Y).length;
+  const cur = r => Y[r.doc_id] !== undefined ? Y[r.doc_id] : r.why === 'your answer' ? r.line : '';
+  const opt = (v, label, c) => `<option value="${v}" ${c === v ? 'selected' : ''}>${label}</option>`;
+  const file = r => String(r.source_file).split(' | ').filter(Boolean).slice(0, 1).map(f => `<a href="/file?q=${r.quarter}&p=${encodeURIComponent(f)}" target=_blank>file</a>`).join('');
+  const list = (line, head, hint) => { const rs = y.rows.filter(r => r.line === line); return rs.length ? `<h2>${head} (${rs.length})</h2><p class=mut>${hint}</p><div class=scroll><table><tr><th>Date<th>${line === 'income' ? 'Customer' : 'Supplier'}<th>Category<th class=n>EUR<th>Why<th>File</tr>
+    ${rs.map(r => `<tr><td class=d>${esc(r.date)}<td><b>${esc(r.name)}</b><div class="mut small">${esc(r.invoice_no)}</div><td>${esc(nice(r.category))}<td class=n>${money(r.amount)}<td class=small>${esc(r.why)}<td>${file(r)}</tr>`).join('')}</table></div>` : ''; };
+  return `<h2 class=t>Income and expenses for ${y.year}<span class=mut>Working paper for the income tax return, from the quarters that are built</span></h2>` + y.notes.map((x, i) => `<p class="${i < y.notes.length - 3 ? 'why' : 'mut small'}">${esc(x)}</p>`).join('') + `
+  <div class=grid><div class=card><span class=mut>Income</span><b class=big>${money(t.income)}</b><span class=mut>invoices issued, without VAT</span></div>
+  <div class=card><span class=mut>Expenses</span><b class=big>${money(t.expenses)}</b><span class=mut>+ wear and tear ${money(t.wear)}</span></div>
+  <div class=card><span class=mut>Profit</span><b class=big>${money(t.profit)}</b><span class="${t.open_count ? 'why' : 'ok'}">${t.open_count ? `${t.open_count} open document(s), EUR ${money(t.open)}, not counted` : 'No open documents'}</span></div>
+  <div class=card><span class=mut>${e ? `Tax estimate, ${nice(e.status)} rates` : 'Tax estimate'}</span><b class=big>${e ? money(e.tax) : 'No rates'}</b><span class=mut>${e ? `on chargeable income ${money(e.chargeable)}${e.other_income ? `, incl. other income ${money(e.other_income)}` : ''}${e.provisional_tax_paid ? ` · paid ${money(e.provisional_tax_paid)}, balance ${money(e.balance)}` : ''}` : 'Add the rates of the year to rules.yml'}</span></div></div>
+  <p><a href="/year?q=${S.label}" target=_blank>Working paper (text)</a> · <a href="/year?q=${S.label}&f=csv" target=_blank>Rows (CSV)</a> <span class="mut small">· tax status, other income and provisional tax paid are set under income_tax in output/decisions.yml</span></p>
+  ${e && e.lines ? `<h2>Tax estimate</h2><div class=scroll><table>${e.lines.map(l => `<tr><td>${esc(l[0])}<td class=n>${money(l[1])}</tr>`).join('')}<tr><td>Provisional assessments paid<td class=n>${money(e.provisional_tax_paid)}</tr><tr><td><b>Balance, with the health insurance contribution</b><td class=n><b>${money(e.balance)}</b></tr></table></div>` : ''}
+  ${y.supplementation ? `<h2>VAT of the whole year and the supplementation</h2><div class=scroll><table><tr><td>5a VAT owed<td class=n>${money(y.supplementation.year['5a'])}</tr><tr><td>5b input VAT<td class=n>${money(y.supplementation.year['5b'])}</tr><tr><td>5c for the year<td class=n>${money(y.supplementation.year['5c'])}</tr>${y.supplementation.quarters.map(q => `<tr><td>Declared for ${esc(q.label)} <span class="mut small">${q.filed ? 'filed.json' : 'not in filed.json: figure of this tool'}</span><td class=n>${money(q.declared)}</tr>`).join('')}<tr><td><b>Supplementation: to pay, or to get back when negative</b><td class=n><b>${money(y.supplementation.difference)}</b></tr></table></div><p class=mut>${esc(y.supplementation.note)}</p>` : ''}
+  <h2>Per quarter</h2><div class=scroll><table><tr><th>Quarter<th>Built<th class=n>Income<th class=n>Expenses<th class=n>Open</tr>${y.quarters.map(x => `<tr><td><a href="#overview?quarter=${x.label}">${qname(x.label)}</a><td class="${x.built ? 'ok' : 'bad'}">${x.built ? 'yes' : 'not built'}<td class=n>${money(x.income)}<td class=n>${money(x.expenses)}<td class=n>${x.open || ''}</tr>`).join('')}</table></div>
+  <h2>Expenses by category</h2><div class=scroll><table><tr><th>Category<th class=n>EUR</tr>${y.by_category.map(c => `<tr><td>${esc(nice(c[0]))}<td class=n>${money(c[1])}</tr>`).join('') || '<tr><td class=mut colspan=2>None yet.</tr>'}</table></div>
+  ${y.assets.length ? `<h2>Assets and wear and tear</h2><div class=scroll><table><tr><th>Asset<th>Bought<th class=n>Cost<th>Class<th class=n>Years<th class=n>This year</tr>${y.assets.map(a => `<tr><td>${esc(a.name)}<td class=d>${esc(a.date)}<td class=n>${money(a.cost)}<td>${esc(nice(a.class))}<td class=n>${a.years || '?'}<td class=n>${money(a.allowance)}</tr>`).join('')}</table></div>` : ''}
+  <h2>Your decisions (${open.length})</h2><p class=mut>Purchases the tool does not put on a line by itself, and the ones you already answered. Open ones are not counted in the profit. Tax-impact doubts go to the accountant first.</p>
+  <div class=scroll><table><tr><th>Date<th>Supplier<th class=n>EUR<th>Question<th>File<th>Your answer</tr>${open.map(r => `<tr><td class=d>${esc(r.date)}<td><b>${esc(r.name)}</b><div class="mut small">${esc(r.invoice_no)} · ${esc(nice(r.category))}</div><td class=n>${money(r.amount)}<td class="small ${r.line === 'open' ? 'why' : 'mut'}">${esc(r.line === 'open' ? r.why : 'answered: ' + nice(r.line))}<td>${file(r)}
+    <td><select onchange="Y['${esc(r.doc_id)}']=this.value;draw()">${opt('', 'Leave open', cur(r))}${opt('expense', 'Business expense of the year', cur(r))}${opt('private', 'Private, not deducted', cur(r))}${cls.map(c => opt('asset:' + c, `Asset: ${nice(c)} (${y.classes[c]} years)`, cur(r))).join('')}</select></tr>`).join('') || '<tr><td class=mut colspan=6>Nothing to decide.</tr>'}</table></div>
+  ${list('expense', 'Expenses', 'Counted in the profit.')}${list('income', 'Income', 'Every invoice you issued in the year, without VAT.')}${list('private', 'Private', 'Not counted.')}
+  <div id=bar><button onclick="saveYear()">Save answers</button><span class="${n ? 'why' : 'mut'}">${n ? n + ' unsaved change(s)' : 'No changes'}</span>${n ? `<button class="sec mini" onclick="Y={};draw()">Discard</button>` : ''}</div>`;
+}
+async function saveYear(){ const res = await post('/save-year?q=' + q(), JSON.stringify({lines: Y}), {'Content-Type': 'application/json'}); if (!res.ok) return alert(await res.text()); Y = {}; load(q(), true); }
 async function save(){
   const documents = {}, links = {}, ignored = [];
   for (const [id, a] of Object.entries(E)) documents[id] = a.v ? (a.v === 'accept' ? {accepted: true, note: a.note} : {treatment: a.v, accepted: true, note: a.note}) : null;
@@ -2459,6 +2970,7 @@ async function upload(kind, input, pid){
   await load(q(), true);
 }
 document.getElementById('up_p').onchange = e => upload(payKind, e.target, payFor);
+document.getElementById('up_c').onchange = e => upload('receipts', e.target);
 async function run(step){
   if (step === 'gmail' && !confirm(`Scan Gmail for ${qname(S.label)}? The current ${S.label} folder is archived and rebuilt from the mailboxes.`)) return;
   const res = await post(`/run?step=${step}&q=${q()}`, ''); if (!res.ok) alert(await res.text()); job();
@@ -2571,7 +3083,7 @@ def log_activity(out: Path, text: str, label: str = '') -> None:
     _write_atomic(path, json.dumps(items[-300:], indent=1).encode())
 
 
-def save_answers(out: Path, documents: dict, ignored: list, links: dict | None = None) -> None:
+def save_answers(out: Path, documents: dict, ignored: list, links: dict | None = None, year: dict | None = None) -> None:
     """Merge the page's answers into output/review_answers.yml (owned by the tool; decisions.yml is never written)."""
     import yaml
     path = out / 'review_answers.yml'
@@ -2583,6 +3095,13 @@ def save_answers(out: Path, documents: dict, ignored: list, links: dict | None =
         elif a.get('treatment') in REVIEW_CHOICES + SALE_TREATMENTS + (None,):
             docs[key] = {k: v for k, v in (('treatment', a.get('treatment')), ('accepted', True), ('note', str(a.get('note') or '')[:300])) if v}
     ans['documents'] = docs
+    lines = ans.get('income_tax') or {}  # the Year tab: doc_id -> expense | private | asset:<class>
+    for key, v in (year or {}).items():
+        if v and (v in YEAR_LINES or re.fullmatch(r'asset:[a-z_]+', str(v))):
+            lines[str(key)] = v
+        else:
+            lines.pop(str(key), None)
+    ans['income_tax'] = lines
     ans['ignored_payments'] = sorted(set(ans.get('ignored_payments') or []) | {str(x) for x in ignored})
     ans['payment_links'] = {**(ans.get('payment_links') or {}), **{str(k): str(v) for k, v in (links or {}).items() if v}}
     path.write_text('# Written by the portal (bookkeeper.py --portal). Keyed by doc_id.\n' + yaml.safe_dump(ans, allow_unicode=True, sort_keys=True))
@@ -2594,15 +3113,17 @@ FLAGS = (('taxi', r'taxi ride'), ('OSS', r'\bOSS\b'), ('no payment', r'no paymen
          ('VAT amount', r'\bVAT\b|net \+|total'), ('file', r'\bfile\b|photo|image'))
 
 
-def row_tags(r: dict) -> tuple[list[str], list[str]]:
+NL_BOX_TAG = {'domestic_input': '5b', 'oss_risk': '5b', 'reverse_charge_eu': '4b + 5b', 'reverse_charge_non_eu': '4a + 5b'}
+
+
+def row_tags(r: dict, home: str = 'MT') -> tuple[list[str], list[str]]:
     """What a document belongs to, for the portal's filters. tags: where it is counted in the return, expense category,
     where it came from, whether a payment was found. flags: one short word per open question (from review_reason)."""
     pay, files = r.get('payment') or '', str(r.get('source_file') or '').lower()
     source = {'bolt_csv': 'Bolt report', 'manual': 'receipt photo' if files.endswith(('.jpg', '.jpeg', '.png')) else 'added by hand'}.get(r.get('source'), 'email')
-    box = BOX_TAG.get(r['treatment'], 'not in the return')
+    box = (NL_BOX_TAG if home == 'NL' else BOX_TAG).get(r['treatment'], 'not in the return')
     if is_sale(r):
-        t = r['treatment']
-        box = 'Box ' + (SALE_BOX[t] if t in SALE_BOX else '/'.join(SALE_RATE_BOX.get(r.get('rate_pct'), ('?',)))) if t in SALE_BOX or t == 'sale_domestic' else 'not in the return'
+        box = sale_box(r, home).replace(' / ', '/') or 'not in the return'
         source = 'sales list' if r.get('source') == 'sales_csv' else 'sales invoice file'
     tags = [box, 'sale' if is_sale(r) else '', str(r.get('category') or '').replace('_', ' '), source,
             'paid' if re.match(r'\d{4}', pay) else 'no payment' if pay.startswith('no payment') else '']
@@ -2697,7 +3218,7 @@ def todo_list(s: dict, period) -> list[dict]:
     rows, lo, hi = s['rows'], period[0].isoformat(), period[1].isoformat()
     waiting = [u for u in s['uploads'] + s['statements'] + s['sales_files'] if u['state'] == 'new']
     bad = [u for u in s['uploads'] + s['statements'] if u['state'] == 'bad']
-    open_ = sum(r['needs_review'] and r['treatment'] not in ('duplicate', 'pre_registration', 'not_a_purchase', 'not_a_sale') for r in rows)
+    open_ = sum(r['needs_review'] and r['treatment'] not in ('duplicate', *NOT_REGISTERED, 'not_a_purchase', 'not_a_sale') for r in rows)
     todo = []
     if not s['built']:
         todo.append({'done': False, 'run': True, 'text': 'Build the quarter (scan Gmail first if the mail was never downloaded for it)'})
@@ -2730,8 +3251,24 @@ def todo_list(s: dict, period) -> list[dict]:
         if s['filed']:
             todo.append({'done': not s['diff'], 'tab': 'return', 'text': 'The figures differ from the filed return in box ' + ', '.join(s['diff']) if s['diff'] else 'Filed: every box equals the filed return'})
         elif date.today() > period[1]:
-            todo.append({'done': False, 'tab': 'return', 'text': 'File the return yourself on the MTCA portal, then record the filed figures in output/filed.json'})
+            todo.append({'done': False, 'tab': 'return', 'text': f'File the return yourself on {s["country"]["portal"]}, then record the filed figures in output/filed.json'})
     return todo
+
+
+def result_cards(rows: list[dict], f: dict, home: str) -> list[list[str]]:
+    """The Result cards of the Overview tab: [label, figure, small print], in the boxes of the home country's return."""
+    n = lambda *ts: sum(r['treatment'] in ts for r in rows)
+    sales = sum(is_sale(r) for r in rows)
+    if home == 'NL':
+        b, e = nl_boxes(rows), lambda x: f'{x:,.0f}'
+        return [['Input VAT on purchases (in 5b)', e(b['input']), f'{n("domestic_input")} documents + {n("oss_risk")} OSS risk items'],
+                ['Reverse charge (4a / 4b), amount / VAT', f'{e(f["4a"] + f["4b"])} / {e(f["4a btw"] + f["4b btw"])}', f'{n("reverse_charge_eu")} EU, {n("reverse_charge_non_eu")} non-EU'],
+                ['Turnover / VAT owed (5a)', f'{e(f["1a"] + f["1b"] + f["1c"] + f["3a"] + f["3b"])} / {e(f["5a"])}', f'{sales} invoices issued' + (f', {e(f["3a"] + f["3b"])} without Dutch VAT (3a / 3b)' if f['3a'] or f['3b'] else '')],
+                ['To pay (5c)' if f['5c'] >= 0 else 'To get back (5c)', e(abs(f['5c'])), 'whole euros, rounded in your favour']]
+    return [['Domestic input VAT (Box 31 / 37)', f'{fmt(f["31"])} / {fmt(f["37"])}', f'{n("domestic_input")} documents + {n("oss_risk")} OSS risk items'],
+            ['Reverse charge (Box 5 / 8)', f'{fmt(f["5"])} / {fmt(f["8"])}', f'{n("reverse_charge_eu")} EU, {n("reverse_charge_non_eu")} non-EU'],
+            ['Sales / output VAT (Box 25)', f'{fmt(f["1"] + f["2"] + f["22"])} / {fmt(f["25"])}', f'{sales} invoices issued' + (f', {fmt(f["1"] + f["2"])} without Maltese VAT (Box 1 / 2)' if f['1'] or f['2'] else '')],
+            ['Tax payable (Box 45)' if f['43'] > 0 else 'Excess credit (Box 42)', fmt(f['45'] if f['43'] > 0 else f['42']), '']]
 
 
 def portal_state(out: Path, label: str, expenses: Path) -> dict:
@@ -2741,13 +3278,14 @@ def portal_state(out: Path, label: str, expenses: Path) -> dict:
     built = (qdir / '.review.json').exists()
     data = json.loads((qdir / '.review.json').read_text()) if built else {'rows': [], 'unpaid': []}
     built_at = (qdir / '.review.json').stat().st_mtime if built else 0.0
+    home = load_rules(out)['home_country']
     for r in data['rows']:
-        r['tags'], r['flags'] = row_tags(r)
+        r['tags'], r['flags'] = row_tags(r, home)
     apath, fpath, period = out / 'review_answers.yml', out / 'filed.json', quarter_range(label)
     answers = ((yaml.safe_load(apath.read_text()) or {}).get('documents') or {}) if apath.exists() else {}
     filed = (json.loads(fpath.read_text()).get(label) if fpath.exists() else None) or None
     brought, bf_note = brought_forward(out, label)
-    form = return_form(data['rows'], brought)
+    form = return_form(data['rows'], brought, home)
     today, recent = date.today(), set()
     for i in range(5):  # this quarter and the four before it can always be picked
         m = today.year * 12 + today.month - 1 - 3 * i
@@ -2763,23 +3301,46 @@ def portal_state(out: Path, label: str, expenses: Path) -> dict:
          'built_at': datetime.fromtimestamp(built_at).strftime('%Y-%m-%d %H:%M') if built else '', 'rows': data['rows'], 'unpaid': data['unpaid'],
          'unbilled': data.get('unbilled') or [], 'sales_files': sales_status(out, data, built_at), 'form_notes': [bf_note] if bf_note else [],
          'answers': answers, 'form': form, 'filed': filed, 'diff': [b for b in form if filed and abs((filed.get(b) or 0) - form[b]) > 0.004],
-         'checks': table_checks(data['rows'], label) if built else [], 'has_key': ai_ready(),
+         'checks': table_checks(data['rows'], label, home) if built else [], 'has_key': ai_ready(),
+         'country': {'code': home, **COUNTRIES.get(home, COUNTRIES['MT'])}, 'cards': result_cards(data['rows'], form, home),
          'uploads': uploads, 'other_quarters': other, 'statements': statements, 'activity': activity,
-         'downloads': [n for n in names if (qdir / n).exists()], 'job': JOB}
+         'downloads': [n for n in names if (qdir / n).exists()], 'job': JOB, 'year': year_figures(out, int(label[:4]))}
     s['todo'] = todo_list(s, period)
     return s
 
 
-def serve_portal(out: Path, label: str, expenses: Path, port: int) -> None:
-    """The local portal, on 127.0.0.1 only. It reads what the builds wrote, takes uploads (statement CSVs, invoices and
+def lan_address() -> str:
+    """This computer's address on the local network (no packet is sent)."""
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(('192.0.2.1', 9))
+            return sock.getsockname()[0]
+        except OSError:
+            return '127.0.0.1'
+
+
+def serve_portal(out: Path, label: str, expenses: Path, port: int, lan: bool = False) -> None:
+    """The local portal, on 127.0.0.1 only unless --lan is given: then it also listens on the local network, for a phone,
+    and every request from another device needs the access key (opened once through the printed link, kept as a cookie;
+    the key is stored in <out>/.portal_key). The connection is plain http: use it on your own network only.
+    On 127.0.0.1 it works as before. It reads what the builds wrote, takes uploads (statement CSVs, invoices and
     receipt photos), starts the Gmail scan or the build as a background job, and stores the review answers.
     Every POST needs the per-run token; files are served only from inside a quarter folder. It never submits anything."""
+    import hmac
     import secrets
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import parse_qs
-    token = secrets.token_urlsafe(16)
+    token, key = secrets.token_urlsafe(16), ''
+    if lan:
+        kpath = out / '.portal_key'
+        if not kpath.exists():
+            kpath.write_text(secrets.token_urlsafe(18))
+            kpath.chmod(0o600)
+        key = kpath.read_text().strip()
     js = lambda x: json.dumps(x).replace('</', '<\\/')
-    page = (PORTAL_PAGE.replace('__TOKEN__', token).replace('__CHOICES__', js(REVIEW_CHOICES)).replace('__SCHOICES__', js(SALE_TREATMENTS)).replace('__FORM__', js(FORM)).replace('__NOT__', js(FORM_NOT_HANDLED))).encode()
+    home = load_rules(out)['home_country']
+    page = (PORTAL_PAGE.replace('__TOKEN__', token).replace('__CHOICES__', js(REVIEW_CHOICES)).replace('__SCHOICES__', js(SALE_TREATMENTS)).replace('__FORM__', js(form_def(home)[0])).replace('__NOT__', js(form_def(home)[1]))).encode()
     types = {'.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.txt': 'text/plain; charset=utf-8',
              '.csv': 'text/csv; charset=utf-8', '.md': 'text/plain; charset=utf-8'}
 
@@ -2803,9 +3364,11 @@ def serve_portal(out: Path, label: str, expenses: Path, port: int) -> None:
         return start_job(name, fn, after)
 
     class Handler(BaseHTTPRequestHandler):
-        def send(self, code, body, ctype='text/plain; charset=utf-8'):
+        def send(self, code, body, ctype='text/plain; charset=utf-8', extra=()):
             body = body if isinstance(body, bytes) else str(body).encode()
             self.send_response(code)
+            for name, value in extra:
+                self.send_header(name, value)
             self.send_header('Content-Type', ctype)
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
@@ -2819,12 +3382,20 @@ def serve_portal(out: Path, label: str, expenses: Path, port: int) -> None:
             return url.path, qs, q if re.fullmatch(r'\d{4}-Q[1-4]', q) else label
 
         def local(self) -> bool:  # a page on another site must not reach this server through the browser
-            return self.headers.get('Host', '').split(':')[0] in ('127.0.0.1', 'localhost')
+            if self.headers.get('Host', '').split(':')[0] in ('127.0.0.1', 'localhost'):
+                return True
+            cookie = re.search(r'(?:^|; *)bk=([\w-]+)', self.headers.get('Cookie', ''))  # --lan: another device, with the access key
+            return bool(key and cookie and hmac.compare_digest(cookie.group(1), key))
 
         def do_GET(self):
             path, qs, q = self.args()
+            if key and path == '/' and hmac.compare_digest(qs.get('k', ''), key):  # the link printed at the start: keep the key as a cookie
+                return self.send(303, '', extra=(('Location', '/'), ('Set-Cookie', f'bk={key}; Max-Age=31536000; HttpOnly; SameSite=Strict; Path=/')))
             if not self.local():
-                return self.send(403, 'forbidden')
+                return self.send(403, 'forbidden: open the link with the access key that the portal printed when it started')
+            if path == '/year':  # the year's working paper, made from the built quarters on request
+                md, rows_csv = write_year(out, int(q[:4]))
+                return self.send(200, rows_csv if qs.get('f') == 'csv' else md, types['.csv' if qs.get('f') == 'csv' else '.md'])
             if path == '/':
                 return self.send(200, page, 'text/html; charset=utf-8')
             if path == '/api/state':
@@ -2853,6 +3424,11 @@ def serve_portal(out: Path, label: str, expenses: Path, port: int) -> None:
                     log_activity(out, f'Saved {len(docs)} answer(s) on documents, {len(ignored)} payment(s) marked as needing no document, {len(links)} payment(s) linked', q)
                     ok = run(f'rebuild {q}', q, lambda: run_final(out, q, None, expenses))
                     return self.send(200 if ok else 409, 'ok' if ok else 'answers saved, but another run is in progress: press Build afterwards')
+                if path == '/save-year':
+                    lines = json.loads(body).get('lines') or {}
+                    save_answers(out, {}, [], None, lines)
+                    log_activity(out, f'Saved {len(lines)} answer(s) for the income tax working paper of {q[:4]}', q)
+                    return self.send(200, 'ok')
                 if path == '/upload':
                     name = Path(qs.get('name', '')).name
                     ext = Path(name).suffix.lower()
@@ -2901,11 +3477,13 @@ def serve_portal(out: Path, label: str, expenses: Path, port: int) -> None:
             pass
 
     try:
-        server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+        server = ThreadingHTTPServer(('0.0.0.0' if lan else '127.0.0.1', port), Handler)
     except OSError as e:
         logger.error('Port %d is in use (%s): another portal is still running. Stop it with Ctrl-C in its terminal, or start this one with --port %d', port, e, port + 1)
         return
     logger.info('Portal: http://127.0.0.1:%d  (quarter %s, Ctrl-C to stop)', port, label)
+    if lan:
+        logger.info('On your phone (same network, plain http): http://%s:%d/?k=%s', lan_address(), port, key)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -2926,15 +3504,20 @@ def main():
     ap.add_argument('--no-cache', action='store_true', help='ignore output/_cache and download every email again')
     ap.add_argument('--max', type=int, help='process at most N emails')
     ap.add_argument('--triage', action='store_true', help='re-run VAT triage (the AI reads the facts, duplicates, noVAT folders, PDFs) on everything already in the ledger; no Gmail')
-    ap.add_argument('--expenses', default=str(HERE / 'output' / 'expenses'), help='folder of hand-collected invoices (Amazon, Google, ...) added to the scope; default output/expenses')
+    ap.add_argument('--expenses', help='folder of hand-collected invoices (Amazon, Google, ...) added to the scope; default <out>/expenses')
     ap.add_argument('--final', action='store_true', help='no Gmail: take the quarter from the ledger, add the expenses and sales folders, triage, summaries and build the merged PDFs')
     ap.add_argument('--portal', action='store_true', help='open the local portal on http://127.0.0.1:<port>: scan Gmail, add statements and receipts, build, review, and see the VAT return form next to the filed figures')
     ap.add_argument('--review', action='store_true', help='same as --portal')
     ap.add_argument('--port', type=int, default=8765, help='port of the review page')
+    ap.add_argument('--lan', action='store_true', help='with --portal: also listen on the local network, for a phone; other devices need the access key in the printed link')
+    ap.add_argument('--compare', action='store_true', help='no Gmail: compare every return in <out>/filed.json with the built quarters (<out>/filed_comparison.md)')
+    ap.add_argument('--year', type=int, help='no Gmail: write the income and expenses working paper of a calendar year from its built quarters (<out>/<year>_income_tax.md and .csv)')
     ap.add_argument('--html-to-pdf', action='store_true', help='only convert already-saved .html receipts to PDF, then exit (no Gmail)')
     args = ap.parse_args()
+    args.expenses = args.expenses or str(Path(args.out) / 'expenses')  # each output folder (one VAT registration) has its own
     global CACHE_ROOT
     CACHE_ROOT = None if args.no_cache else Path(args.out) / '_cache'
+    HOME = load_rules(Path(args.out))['home_country']
 
     if args.html_to_pdf:
         out = Path(args.out)
@@ -2944,6 +3527,19 @@ def main():
         ledger_path.write_text(json.dumps(ledger, indent=2))
         return
 
+    if args.compare:
+        md = write_comparison(Path(args.out))
+        (Path(args.out) / 'filed_comparison.md').write_text(md)
+        print(md)
+        return
+
+    if args.year:
+        md, rows_csv = write_year(Path(args.out), args.year)
+        (Path(args.out) / f'{args.year}_income_tax.md').write_text(md)
+        (Path(args.out) / f'{args.year}_income_tax.csv').write_text(rows_csv)
+        print(md)
+        return
+
     if args.final or args.review or args.portal:
         client = ai_client('--final') if args.final and not args.no_ai else None
         label = args.quarter or last_quarter()
@@ -2951,7 +3547,7 @@ def main():
             run_final(Path(args.out), label, client, Path(args.expenses))
             log_usage()
         if args.review or args.portal:
-            serve_portal(Path(args.out), label, Path(args.expenses), args.port)
+            serve_portal(Path(args.out), label, Path(args.expenses), args.port, args.lan)
         return
 
     if args.triage:

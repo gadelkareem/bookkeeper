@@ -6,7 +6,9 @@ it reads output/golden.json (not committed) and is skipped when that file or the
 import csv
 import json
 import os
+import tempfile
 import unittest
+from datetime import date
 import warnings
 from pathlib import Path
 
@@ -384,6 +386,206 @@ class Demo(unittest.TestCase):
         self.assertEqual((len(data['unbilled']), len(data['unpaid']), b.sales_gaps(rows)), (1, 1, ['INV-0047']))
         for name in (f'{label}_VAT_worksheet.md', f'{label}_recapitulative_statement.csv', f'{label}_claimable.pdf', 'summary.csv'):
             self.assertTrue((qdir / name).exists(), name)
+        # the year: the two quarters before it are built too, every check passes there, and the working paper adds up
+        out = qdir.parent
+        for q in ('2026-Q1', '2026-Q2'):
+            rows = json.loads((out / q / '.review.json').read_text())['rows']
+            self.assertEqual([c[0] for c in b.table_checks(rows, q) if not c[1]], [], q)
+        y = b.year_figures(out, 2026)
+        t = y['totals']
+        self.assertEqual([q['built'] for q in y['quarters']], [True, True, True, False])
+        self.assertAlmostEqual(t['income'], sum(q['income'] for q in y['quarters']), places=2)
+        self.assertAlmostEqual(t['profit'], t['income'] - t['expenses'] - t['wear'], places=2)
+        self.assertEqual(t['wear'], 64.0)  # the desk of the year before: 640 over 10 years
+        laptop = next(r for r in y['rows'] if r['amount'] == 1499.0)
+        self.assertEqual(laptop['line'], 'open')
+        self.assertEqual(y['estimate']['balance'], round(y['estimate']['tax'] - 500, 2))
+        b.save_answers(out, {}, [], None, {laptop['doc_id']: 'asset:computers'})
+        y2 = b.year_figures(out, 2026)
+        self.assertAlmostEqual(y2['totals']['wear'], 64.0 + 1499.0 / 4, places=2)
+        self.assertEqual(y2['totals']['open_count'], t['open_count'] - 1)
+        self.assertIn('Assets and wear and tear', b.write_year(out, 2026)[0])
+
+
+class Year(unittest.TestCase):
+    R = {**RULES, 'wear_and_tear_years': {'computers': 4}, 'capital_hint_eur': 500, 'capital_hint_categories': ['hardware'], 'income_tax_documents': {}}
+
+    def row(self, **kw):
+        return {'doc_id': 'd1', 'direction': 'purchase', 'supplier': 'Acme Ltd', 'invoice_no': 'A-1', 'treatment': 'domestic_input', 'net_eur': 100.0, 'vat_eur': 18.0,
+                'gross_eur': 118.0, 'category': 'software', 'reason': '', **kw}
+
+    def test_tax_tables_are_continuous_and_match_known_points(self):
+        import yaml
+        tables = yaml.safe_load((b.HERE / 'rules.yml').read_text())['income_tax_rates'][2026]
+        self.assertEqual(len(tables), 7)
+        for status, bands in tables.items():
+            self.assertIsNone(bands[-1][0], status)
+            for (limit, rate, sub), (_, rate2, sub2) in zip(bands, bands[1:]):  # no jump in the tax at a band limit
+                self.assertAlmostEqual(limit * rate / 100 - sub, limit * rate2 / 100 - sub2, places=2, msg=status)
+        single = tables['single']
+        self.assertEqual([b.income_tax(x, single) for x in (0, 12000, 16000, 20000, 60000, 100000)], [0.0, 0.0, 600.0, 1600.0, 11600.0, 25600.0])
+
+    def test_claimed_purchase_is_an_expense_without_vat(self):
+        self.assertEqual(b.year_line(self.row(), self.R)[:2], ('expense', 100.0))
+
+    def test_unclaimed_vat_is_part_of_the_cost(self):
+        self.assertEqual(b.year_line(self.row(treatment='foreign_vat'), self.R)[:2], ('expense', 118.0))
+
+    def test_no_business_signal_blocked_and_unclassified_stay_open(self):
+        for kw in ({'treatment': 'foreign_vat', 'supplier': 'Corner Shop'}, {'treatment': 'blocked'}, {'treatment': 'needs_review'}):
+            self.assertEqual(b.year_line(self.row(**kw), self.R)[0], 'open', kw)
+
+    def test_personal_duplicate_and_large_equipment(self):
+        self.assertEqual(b.year_line(self.row(treatment='personal'), self.R)[0], 'private')
+        self.assertEqual(b.year_line(self.row(treatment='duplicate'), self.R)[0], '')
+        self.assertEqual(b.year_line(self.row(category='hardware', net_eur=900.0), self.R)[0], 'open')
+        self.assertEqual(b.year_line(self.row(category='hardware', net_eur=90.0), self.R)[0], 'expense')
+
+    def test_owner_answer_wins_and_unknown_asset_class_is_ignored(self):
+        r = self.row(treatment='blocked')
+        self.assertEqual(b.year_line(r, {**self.R, 'income_tax_documents': {'d1': 'expense'}})[:2], ('expense', 118.0))
+        self.assertEqual(b.year_line(r, {**self.R, 'income_tax_documents': {'a1': 'asset:computers'}})[0], 'asset:computers')
+        self.assertEqual(b.year_line(r, {**self.R, 'income_tax_documents': {'d1': 'asset:yachts'}})[0], 'open')
+
+    def test_sales_are_income_without_vat_and_credit_notes_reduce_it(self):
+        sale = self.row(direction='sale', treatment='sale_domestic')
+        self.assertEqual(b.year_line(sale, self.R)[:2], ('income', 100.0))
+        self.assertEqual(b.year_line({**sale, 'net_eur': -50.0}, self.R)[:2], ('income', -50.0))
+        self.assertEqual(b.year_line({**sale, 'treatment': 'not_a_sale'}, self.R)[0], '')
+
+
+class Netherlands(unittest.TestCase):
+    """home_country: NL. The Dutch return in whole euros, the yearly supplementation and the box 1 estimate. Made-up figures."""
+    R = {**RULES, 'home_country': 'NL', 'standard_rate': 21, 'registration_date': '2020-01-01', 'vat_rates': {'NL': [21, 9], 'MT': [18], 'IE': [23]},
+         'suppliers': [{'match': 'acme|cloudco|usai', 'business': True}]}
+
+    def sale(self, net, rate=21, **kw):
+        rec = {'vendor': 'Klant BV', 'date': '2026-02-01', 'invoice_number': kw.pop('no', 'F-1'), 'currency': 'EUR', 'net_amount': net, 'vat_amount': round(net * rate / 100, 2),
+               'total_amount': round(net * (100 + rate) / 100, 2), 'vat_rate': rate, 'customer_country': 'NL', 'customer_vat': '', 'supply': 'services', 'confidence': 1.0, 'files': [], **kw}
+        return b.sale_row('s' + rec['invoice_number'], rec, self.R, Fx())
+
+    def buy(self, **kw):
+        base = {'total_amount': 121.0, 'vat_amount': 21.0, 'vat_rate': 21, 'vat_country': 'NL', 'supplier_country': 'NL', 'supplier_vat': 'NL123456789B01', 'buyer_vat': '', 'date': '2026-02-01'}
+        return b.build_row(kw.pop('key', 'p1'), doc(**{**base, **kw}), self.R, {}, Fx())
+
+    def rows(self):
+        return [self.sale(1234.56), self.sale(-100.0, no='F-2'), self.sale(200.0, rate=9, no='F-3'),
+                self.sale(5000.0, rate=0, no='F-4', customer_country='DE', customer_vat='DE123456789'),
+                self.sale(700.0, rate=0, no='F-5', customer_country='US'), self.sale(300.0, rate=0, no='F-6', customer_country='US', supply='goods'),
+                self.buy(total_amount=60.59, net_amount=50.07, vat_amount=10.52, invoice_number='A-1'),
+                self.buy(key='p2', vendor='CloudCo', total_amount=100.0, net_amount=100.0, vat_amount=0, vat_rate=0, vat_country=None, supplier_country='IE', supplier_vat='IE1234567T', invoice_number='C-1'),
+                self.buy(key='p3', vendor='USAI Inc', total_amount=33.33, net_amount=33.33, vat_amount=0, vat_rate=0, vat_country=None, supplier_country='US', supplier_vat='', invoice_number='U-1')]
+
+    def test_treatments_and_wording(self):
+        rows = self.rows()
+        self.assertEqual([r['treatment'] for r in rows], ['sale_domestic', 'sale_domestic', 'sale_domestic', 'sale_eu_reverse_charge', 'sale_outside_malta', 'sale_export',
+                                                          'domestic_input', 'reverse_charge_eu', 'reverse_charge_non_eu'])
+        self.assertEqual(rows[6]['reason'], 'Dutch 21% tax invoice')
+        self.assertEqual(rows[7]['rc_vat_eur'], 21.0)  # reverse charge at the Dutch standard rate
+        self.assertEqual(self.buy(vat_rate=18, vat_amount=18.0, total_amount=118.0, vat_country='MT', supplier_country='MT')['treatment'], 'foreign_vat')
+        self.assertEqual(self.sale(100.0, rate=13)['treatment'], 'sale_domestic')  # another rate is rubriek 1c
+        self.assertEqual([b.sale_box(r, 'NL') for r in rows[:6]], ['1a', '1a', '1b', '3b', '', '3a'])
+        self.assertEqual(b.row_tags(rows[7], 'NL')[0][0], '4b + 5b')
+
+    def test_registration_end(self):
+        R, old = {**self.R, 'registration_end': '2026-02-28'}, self.R
+        try:
+            type(self).R = R
+            self.assertEqual(self.buy(date='2026-02-28')['treatment'], 'domestic_input')          # the last day still counts
+            late = self.buy(date='2026-03-01')
+            self.assertEqual((late['treatment'], late['bucket']), ('post_registration', 'noVAT'))  # no return left to claim it in
+            self.assertEqual(b.year_line(late, R)[0], 'open')
+            credit = self.sale(-500.0, no='C-9', date='2026-05-01')                                # credit note for an earlier invoice
+            self.assertEqual((credit['treatment'], credit['period'], credit['invoice_date']), ('sale_domestic', '2026-Q1', '2026-05-01'))
+            self.assertIn('reported in the last period', credit['review_reason'])
+            self.assertEqual(b.sale_day('2026-05-01', R), '2026-02-28')
+            self.assertEqual(self.sale(-500.0, no='C-9', date='2026-05-01', vat_rate=0.21)['rate_pct'], 21)  # a rate read as a fraction
+            x = b.return_boxes([credit, late], 'NL')
+            self.assertEqual((x['1a'], x['1a btw'], x['5b'], x['5c']), (-500.0, -105.0, 0.0, -105.0))
+        finally:
+            type(self).R = old
+        self.assertEqual(self.sale(100.0, date='2026-05-01')['period'], '2026-Q2')                 # no end date: the document's own date
+
+    def test_boxes_are_whole_euros_rounded_in_the_taxpayers_favour(self):
+        x = b.return_boxes(self.rows(), 'NL')
+        self.assertEqual((x['1a'], x['1a btw']), (1135.0, 238.0))   # net 1,134.56; VAT 259.26 - 21.00 = 238.26, down
+        self.assertEqual((x['1b'], x['1b btw'], x['3a'], x['3b']), (200.0, 18.0, 300.0, 5000.0))  # services to the US are in no rubriek
+        self.assertEqual((x['4a'], x['4a btw'], x['4b'], x['4b btw']), (33.0, 7.0, 100.0, 21.0))  # reverse charge: 33.33 x 21% = 7.00 on the row
+        self.assertEqual((x['5a'], x['5b'], x['5c']), (284.0, 39.0, 245.0))                       # input 10.52 up to 11, plus 7 + 21
+        f = b.return_form(self.rows(), home='NL')
+        self.assertEqual(set(f), {k for _, lines in b.NL_FORM for _, boxes in lines for k in boxes})
+        self.assertTrue(all(f[k] == 0 for k in b.NL_NOT_HANDLED))
+        self.assertEqual([c[0] for c in b.table_checks(self.rows(), '2026-Q1', 'NL') if not c[1]], [])
+        self.assertEqual(b.recap_statement(self.rows()), [['DE', 'DE123456789', 'Klant BV', 'services', '5000.00']])
+
+    def test_supplementation_is_the_year_against_the_quarters(self):
+        import tempfile
+        q1, q2 = [self.sale(1000.4)], [self.sale(1000.4, no='F-2', date='2026-05-01')]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / 'filed.json').write_text(json.dumps({'2026-Q1': {'5c': 200}}))
+            got = b.nl_supplementation(out, 2026, {'2026-Q1': q1, '2026-Q2': q2})
+            self.assertIsNone(b.nl_supplementation(out, 2026, {}))
+        self.assertEqual(got['year']['5c'], 420.0)                                          # 2 x 210.08 = 420.16, down
+        self.assertEqual([(q['declared'], q['filed']) for q in got['quarters']], [(200.0, True), (210.0, False)])
+        self.assertEqual((got['declared'], got['difference']), (410.0, 10.0))
+        self.assertIn('next return', got['note'])
+
+    def params(self, year):
+        import yaml
+        return yaml.safe_load((b.HERE / 'rules.yml').read_text())['nl_income_tax'][year]
+
+    def test_box_1_estimate(self):
+        e = b.nl_income_tax(100000, self.params(2025), {'hours_criterion': True, 'provisional_tax_paid': 30000})
+        # 100,000 - 2,470 = 97,530; exemption 12.7% = 12,386.31, up to 12,387; taxable 85,143
+        self.assertEqual((e['taxable_profit'], e['chargeable']), (85143.0, 85143.0))
+        # 3,140 + 14,383 + 4,121 tax, 1,785 rate adjustment on 14,857, premiums 10,628, labour rebate 5,599 - 6.51% x 56,929 = 1,892
+        self.assertEqual((e['income_tax'], e['premiums'], e['rebates'], e['tax'], e['zvw']), (23429.0, 10628.0, 1892.0, 32165.0, 3990.0))
+        self.assertEqual(e['balance'], 32165.0 + 3990.0 - 30000.0)
+        plain = b.nl_income_tax(100000, self.params(2025), {})  # without the hours criterion there is no self-employed deduction
+        self.assertEqual(plain['taxable_profit'], 87300.0)
+        gifts = b.nl_income_tax(100000, self.params(2025), {'hours_criterion': True, 'gifts': 20000})
+        self.assertEqual(gifts['chargeable'], 85143.0 - 8515.0)  # 20,000 less 1% (851), capped at 10% of 85,143 = 8,514.3, up
+        low = b.nl_income_tax(30000, self.params(2026), {'hours_criterion': True})
+        self.assertTrue(any('not calculated' in name for name, _ in low['lines']))  # the labour rebate below its phase-out
+        for year in (2023, 2024, 2025, 2026):
+            p = self.params(year)
+            self.assertIsNone(p['bands'][-1][0])
+            self.assertEqual(p['bands'][0][0], p['premium_limit'])
+            self.assertAlmostEqual(p['bands'][-1][1] - p['bands'][-2][1], p['deduction_cap']['correction_pct'], places=2)
+
+    def test_year_and_rules_follow_the_home_country(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / 'decisions.yml').write_text('home_country: NL\nincome_tax: {years: {2026: {hours_criterion: true}}}\n')
+            rules = b.load_rules(out)
+            self.assertEqual((rules['home_country'], rules['standard_rate'], rules['capital_hint_eur'], rules['wear_and_tear_years']['business_assets']), ('NL', 21, 450, 5))
+            (out / '2026-Q1').mkdir()
+            rows = [{k: v for k, v in r.items() if not k.startswith('_')} for r in (self.sale(50000.0), self.buy())]
+            (out / '2026-Q1' / '.review.json').write_text(json.dumps({'rows': rows}))
+            y = b.year_figures(out, 2026)
+            md, _ = b.write_year(out, 2026)
+            self.assertEqual(b.brought_forward(out, '2026-Q2'), (0.0, ''))
+        self.assertEqual((y['totals']['income'], y['totals']['expenses'], y['estimate']['status']), (50000.0, 100.0, 'Dutch box 1'))
+        self.assertEqual(y['supplementation']['year']['5c'], 10500.0 - 21.0)
+        self.assertIn('Tax estimate (Dutch box 1', md)
+        self.assertIn('Supplementation', md)
+        self.assertEqual(b.load_rules(Path('/nonexistent'))['home_country'], 'MT')
+
+    def test_private_filed_figures(self):
+        """output/nl_golden.json (not committed): returns an accountant filed, {"income_tax": [{year, profit, own, tax, zvw}], "vat": [{net, vat, input, 5c}]}."""
+        path = Path(os.environ.get('BOOKKEEPER_OUT', b.HERE / 'output')) / 'nl_golden.json'
+        if not path.exists():
+            self.skipTest('no output/nl_golden.json')
+        gold = json.loads(path.read_text())
+        for g in gold.get('income_tax', []):
+            e = b.nl_income_tax(g['profit'], self.params(g['year']), g['own'])
+            self.assertEqual((e['tax'], e['zvw']), (g['tax'], g['zvw']), g['year'])
+        for g in gold.get('vat', []):
+            rows = [{'treatment': 'sale_domestic', 'rate_pct': 21, 'net_eur': g['net'], 'vat_eur': g['vat'], 'rc_vat_eur': None},
+                    {'treatment': 'domestic_input', 'rate_pct': 21, 'net_eur': 0, 'vat_eur': g['input'], 'rc_vat_eur': None}]
+            self.assertEqual(b.nl_boxes(rows)['5c'], g['5c'], g)
 
 
 class Golden(unittest.TestCase):
@@ -412,6 +614,98 @@ class Golden(unittest.TestCase):
                     self.assertEqual((r['net_eur'], r['rc_vat_eur'] if r['treatment'] in b.RC else r['vat_eur']), (net, vat))
             with self.subTest(label=label, part='nothing else claimed'):
                 self.assertEqual(sorted(set(claimed) - {b.norm_no(k) for k in want.get('documents', claimed)}), [])
+
+
+class FiledReturns(unittest.TestCase):
+    """filed.json against the tool. The first tests use a made-up folder; the last one reads every real output folder of
+    this checkout (not committed) and fails on a filed box the tool does not reproduce, unless filed.json explains it."""
+
+    def folder(self, tmp, filed, **quarters):
+        out = Path(tmp)
+        (out / 'decisions.yml').write_text('home_country: NL\n')
+        (out / 'filed.json').write_text(json.dumps(filed))
+        for label, rows in quarters.items():
+            (out / label.replace('_', '-')).mkdir()
+            (out / label.replace('_', '-') / '.review.json').write_text(json.dumps({'rows': [{k: v for k, v in r.items() if not k.startswith('_')} for r in rows]}))
+        return out
+
+    def test_quarter_year_and_explanations(self):
+        n = Netherlands()
+        q1 = [n.sale(1000.0), n.buy(total_amount=121.0, net_amount=100.0, vat_amount=21.0, invoice_number='A-1')]
+        q2 = [n.sale(2000.0, no='F-2', date='2026-05-01')]
+        filed = {'2026-Q1': {'1a': 1000, '1a btw': 210, '5b': 30, '5c': 180}, '2026-Q3': {'5c': 5}, '2026': {'1a': 3000, '5c': 609},
+                 '_explained': {'2026-Q1': {'5b': 'one receipt was never emailed'}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.folder(tmp, filed, **{'2026_Q1': q1, '2026_Q2': q2})
+            got = {p['period']: p for p in b.compare_filed(out)}
+            line = lambda period, box: next(l for l in got[period]['lines'] if l['box'] == box)
+            self.assertEqual([line('2026-Q1', k)['difference'] for k in ('1a', '1a btw', '5b', '5c')], [0.0, 0.0, -9.0, 9.0])
+            self.assertEqual(line('2026-Q1', '5b')['note'], 'one receipt was never emailed')
+            self.assertEqual([r['invoice_no'] for r in line('2026-Q1', '5b')['rows']], ['A-1'])  # what the tool counted in the box that differs
+            self.assertEqual((got['2026-Q3']['built'], line('2026-Q3', '5c')['difference']), (False, None))
+            self.assertEqual(got['2026']['missing'], ['2026-Q3', '2026-Q4'])                      # a year needs its four quarters
+            self.assertIsNone(line('2026', '1a')['difference'])
+            for q in ('2026-Q3', '2026-Q4'):
+                (out / q).mkdir()
+                (out / q / '.review.json').write_text('{"rows": []}')
+            year = {l['box']: l['difference'] for p in b.compare_filed(out) if p['period'] == '2026' for l in p['lines']}
+            self.assertEqual(year, {'1a': 0.0, '5c': 0.0})                                        # 630 - 21 = 609 over the whole year
+            self.assertIn('| 5b | 30.00 | 21.00 | -9.00 | one receipt was never emailed |', b.write_comparison(out))
+
+    def test_own_invoice_in_the_mailbox_is_not_a_purchase(self):
+        n = Netherlands()
+        sale = n.sale(1000.0, no='2025-007')
+        copy = n.buy(vendor='Acme BV', total_amount=1210.0, net_amount=1000.0, vat_amount=210.0, invoice_number='2025 007')  # issued by the customer on the owner's behalf
+        other = n.buy(key='p2', total_amount=121.0, net_amount=100.0, vat_amount=21.0, invoice_number='A-1')
+        same_no = n.buy(key='p3', total_amount=60.5, net_amount=50.0, vat_amount=10.5, invoice_number='2025-007')        # a supplier's own number 2025-007
+        self.assertEqual(b.return_boxes([sale, copy, other, same_no], 'NL')['5b'], 242.0)   # before: the sale's VAT is claimed back
+        self.assertEqual(b.own_invoices([sale, copy, other, same_no]), 1)
+        self.assertEqual([r['treatment'] for r in (copy, other, same_no)], ['not_a_purchase', 'domestic_input', 'domestic_input'])
+        x = b.return_boxes([sale, copy, other, same_no], 'NL')
+        self.assertEqual((x['1a btw'], x['5b'], x['5c']), (210.0, 32.0, 178.0))
+
+    def test_two_own_vat_numbers(self):
+        n = Netherlands()
+        R = {**n.R, 'suppliers': [], 'vat_numbers': {b.norm_no('NL111111111B01'), b.norm_no('NL222222222B02')}}   # e.g. the Dutch btw-id and the number for returns
+        buy = lambda buyer: b.build_row('p', doc(total_amount=121.0, vat_amount=21.0, vat_rate=21, vat_country='NL', supplier_country='NL', supplier_vat='NL123456789B01',
+                                                 buyer_vat=buyer, date='2026-02-01'), R, {}, Fx())
+        self.assertEqual([buy(v)['treatment'] for v in ('NL222222222B02', 'NL 1111.11.111.B01', 'NL999999999B01')], ['domestic_input', 'domestic_input', 'needs_review'])
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'decisions.yml').write_text('vat_number: [NL111111111B01, NL222222222B02]\n')
+            self.assertEqual(b.load_rules(Path(tmp))['vat_numbers'], {b.norm_no('NL111111111B01'), b.norm_no('NL222222222B02')})
+            (Path(tmp) / 'decisions.yml').write_text('vat_number: MT12345678\n')
+            self.assertEqual((b.load_rules(Path(tmp))['vat_numbers'], b.load_rules(Path(tmp))['vat_number']), ({b.norm_no('MT12345678')}, b.norm_no('MT12345678')))
+
+    def test_two_hand_collected_invoices_same_day_and_amount(self):
+        mk = lambda no, source='manual': doc(vendor='Sitehost Ltd', date='2025-10-08', invoice_number=no, total_amount=16.94, vat_amount=2.94, source=source)
+        a, same, other, mail = mk('204412076'), mk('204412076'), mk('204412067'), mk('ORDER-55', source=None)
+        docs = [a, same, other, mail]
+        self.assertEqual(b.mark_duplicates(docs, {id(d): f'k{i}' for i, d in enumerate(docs)}), 2)
+        self.assertEqual([bool(d['duplicate_of']) for d in docs], [False, True, False, True])   # the second domain's invoice is kept
+
+    def test_sales_list_with_real_world_headers(self):
+        text = ('Invoice Number,Date,Hours Worked,Total excl. VAT (€),VAT Due (€),Total incl. VAT (€),Customer Name,Rate per Hour (€)\n'
+                'F-1,01/31/2025,120,"€16,200","€3,402","€19,602",Klant BV,€135\n,,40,"€5,400",,,,€135\nF-2,02/03/2025,8,"€1,080",€226.80,"€1,306.80",Klant BV,€135\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'list.csv').write_text(text)
+            got = b.read_sales_csv(Path(tmp) / 'list.csv')
+        # 01/31 can only be month first, so the whole file is; "16,200" is sixteen thousand; the rows under an invoice are skipped
+        self.assertEqual([(r['invoice_number'], r['date'], r['net_amount'], r['vat_amount'], r['total_amount'], r['vat_rate']) for r in got],
+                         [('F-1', '2025-01-31', 16200.0, 3402.0, 19602.0, None), ('F-2', '2025-02-03', 1080.0, 226.8, 1306.8, None)])
+        self.assertEqual((b.parse_date('17-01-24'), b.to_number('1.234,56'), b.to_number('1,234.56'), b.to_number('12,50')), (date(2024, 1, 17), 1234.56, 1234.56, 12.5))
+
+    def test_private_filed_returns(self):
+        """Every output folder with a filed.json: a built period must give the filed figure in every box, or filed.json
+        must say why under "_explained": {period: {box: text}}."""
+        folders = [d for d in sorted(b.HERE.glob('output*')) if (d / 'filed.json').exists()]
+        if not folders:
+            self.skipTest('no output folder with filed.json')
+        for out in folders:
+            for p in b.compare_filed(out):
+                for l in p['lines']:
+                    if l['difference'] is not None and not l['note']:
+                        with self.subTest(folder=out.name, period=p['period'], box=l['box']):
+                            self.assertEqual(l['tool'], l['filed'])
 
 
 if __name__ == '__main__':

@@ -40,3 +40,101 @@ suppliers:
   - match: '\b(wolt|talabat)\b'
     treatment: blocked
     reason: food and drink
+
+# ---------- annual income tax working paper (--year, and the Year tab of the portal) ----------
+# Resident individual rates per basis year and tax status: [income up to, rate %, amount to subtract]; the last band has
+# no upper limit. Source for 2026: PwC Worldwide Tax Summaries, Malta, reviewed 30 Sep 2026. The official MTCA table was
+# not read by the tool's author: check the figures before you rely on them, and add a year here when its rates are published.
+# The "with children" tables have residence and nationality conditions.
+income_tax_rates:
+  2026:
+    single: [[12000, 0, 0], [16000, 15, 1800], [60000, 25, 3400], [null, 35, 9400]]
+    married: [[15000, 0, 0], [23000, 15, 2250], [60000, 25, 4550], [null, 35, 10550]]
+    married_1_child: [[17500, 0, 0], [26500, 15, 2625], [60000, 25, 5275], [null, 35, 11275]]
+    married_2_children: [[22500, 0, 0], [32000, 15, 3375], [60000, 25, 6575], [null, 35, 12575]]
+    parent: [[13000, 0, 0], [17500, 15, 1950], [60000, 25, 3700], [null, 35, 9700]]
+    parent_1_child: [[14500, 0, 0], [21000, 15, 2175], [60000, 25, 4275], [null, 35, 10275]]
+    parent_2_children: [[18500, 0, 0], [25500, 15, 2775], [60000, 25, 5325], [null, 35, 11325]]
+
+# Wear and tear: the minimum number of years an asset is written off over, straight line (same source).
+wear_and_tear_years:
+  computers: 4
+  software: 4
+  motor_vehicles: 5
+  furniture: 10
+  air_conditioners: 6
+  communications_equipment: 6
+  other_machinery: 5
+  other_plant: 10
+
+# A purchase of equipment at or above this EUR amount is not counted as an expense until you say whether it is an
+# expense of the year or an asset written off over several years. The amount is only a prompt to ask, not a legal limit.
+capital_hint_eur: 500
+capital_hint_categories: [hardware]
+
+# ---------- per-country settings: the keys under your home_country replace the ones above ----------
+# home_country itself is set in output/decisions.yml (home_country: NL). One output folder is one VAT registration.
+countries:
+  NL:
+    # Business assets are written off at no more than 20% of the cost a year, goodwill 10%; an asset under EUR 450 is a
+    # cost of the year. Source: belastingdienst.nl (afschrijving, kleinschaligheidsinvesteringsaftrek), read 4 Dec 2026.
+    capital_hint_eur: 450
+    wear_and_tear_years:
+      business_assets: 5
+      goodwill: 10
+
+# ---------- the Netherlands: income tax (box 1) of a sole trader below state pension age, per year ----------
+# bands: [income up to, income tax %], without the national insurance premiums; the last band has no limit.
+# premium_pct on the income up to premium_limit. deduction_cap: the self-employed deduction, the SME profit exemption and
+# gifts count at the capped rate only, so correction_pct is charged on the part of them above threshold.
+# general_rebate / labour_rebate: [income from, rebate at that income, % of the income above it]. The labour rebate is
+# listed from its phase-out only: below that income it is not calculated, and its basis here (the profit before the
+# entrepreneur's deductions, plus other_income) was not checked against the official text.
+# Sources: 2024 to 2026 belastingdienst.nl, read 4 Dec 2026 (the 2024 correction_pct is 49.50 - 36.97, derived).
+# 2023 comes from a return filed by an accountant, not from the official tables. Check a year before you rely on it.
+nl_income_tax:
+  2023:
+    self_employed_deduction: 5030
+    sme_exemption_pct: 14
+    bands: [[37149, 9.28], [73031, 36.93], [null, 49.5]]
+    premium_pct: 27.65
+    premium_limit: 37149
+    deduction_cap: {threshold: 73031, correction_pct: 12.57}
+    zvw_pct: 5.43
+    zvw_max_income: 66956
+  2024:
+    self_employed_deduction: 3750
+    starter_deduction: 2123
+    sme_exemption_pct: 13.31
+    bands: [[38098, 9.32], [75518, 36.97], [null, 49.5]]
+    premium_pct: 27.65
+    premium_limit: 38098
+    deduction_cap: {threshold: 75518, correction_pct: 12.53}
+    zvw_pct: 5.32
+    zvw_max_income: 71628
+    general_rebate: [[0, 3362, 0], [24812, 3362, -6.63], [75518, 0, 0]]
+    labour_rebate: [[39957, 5532, -6.51], [124934, 0, 0]]
+  2025:
+    self_employed_deduction: 2470
+    starter_deduction: 2123
+    sme_exemption_pct: 12.7
+    bands: [[38441, 8.17], [76817, 37.48], [null, 49.5]]
+    premium_pct: 27.65
+    premium_limit: 38441
+    deduction_cap: {threshold: 76817, correction_pct: 12.02}
+    zvw_pct: 5.26
+    zvw_max_income: 75864
+    general_rebate: [[0, 3068, 0], [28406, 3068, -6.337], [76817, 0, 0]]
+    labour_rebate: [[43071, 5599, -6.51], [129078, 0, 0]]
+  2026:
+    self_employed_deduction: 1200
+    starter_deduction: 2123
+    sme_exemption_pct: 12.7
+    bands: [[38883, 8.1], [78426, 37.56], [null, 49.5]]
+    premium_pct: 27.65
+    premium_limit: 38883
+    deduction_cap: {threshold: 78426, correction_pct: 11.94}
+    zvw_pct: 4.85
+    zvw_max_income: 79409
+    general_rebate: [[0, 3115, 0], [29736, 3115, -6.398], [78426, 0, 0]]
+    labour_rebate: [[45592, 5685, -6.51], [132920, 0, 0]]
